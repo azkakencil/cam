@@ -34,7 +34,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -56,9 +55,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.graphicsLayer
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.sin
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalView
@@ -400,28 +396,4 @@ fun GlassSheet(
       content()
     }
   }
-}
-
-/**
- * Bentuk bergerigi halus bergaya roda gigi / scalloped badge untuk tombol pengaturan Fluid Glass.
- */
-fun SerratedGearShape(
-  teethCount: Int = 10,
-  valleyRatio: Float = 0.83f,
-): Shape = GenericShape { size, _ ->
-  val cx = size.width / 2f
-  val cy = size.height / 2f
-  val outerR = size.minDimension / 2f
-  val innerR = outerR * valleyRatio.coerceIn(0.65f, 0.96f)
-  val steps = (teethCount * 16).coerceAtLeast(96)
-  for (i in 0 until steps) {
-    val theta = (2.0 * PI * i) / steps
-    val raw = (1.0 + cos(theta * teethCount)) * 0.5
-    val smoothTooth = raw * raw * (3.0 - 2.0 * raw)
-    val r = innerR + (outerR - innerR) * smoothTooth.toFloat()
-    val x = cx + (cos(theta) * r).toFloat()
-    val y = cy + (sin(theta) * r).toFloat()
-    if (i == 0) moveTo(x, y) else lineTo(x, y)
-  }
-  close()
 }

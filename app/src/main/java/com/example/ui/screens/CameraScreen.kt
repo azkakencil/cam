@@ -21,8 +21,6 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -43,7 +41,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -51,6 +48,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -80,8 +78,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntSize
@@ -122,10 +118,8 @@ import com.example.ui.components.ZoomSelector
 import com.example.ui.glass.GlassButton
 import com.example.ui.glass.GlassPill
 import com.example.ui.glass.GlassSurface
-import com.example.ui.glass.SerratedGearShape
 import com.example.ui.icons.SfFlashIcon
 import com.example.ui.icons.SfFlipCameraIcon
-import com.example.ui.icons.SfGearIcon
 import com.example.ui.icons.SfLivePhotoIcon
 import com.example.ui.theme.GlassSpecularTop
 import com.example.ui.theme.IosRed
@@ -453,24 +447,16 @@ private fun CameraViewfinderContent(
       horizontalAlignment = Alignment.CenterHorizontally,
       verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-      Row(
+      GlassPill(
+        visible = state.isTopPillVisible,
+        tintAlpha = 0.36f,
+        horizontalPadding = 12.dp,
+        verticalPadding = 6.dp,
         modifier = Modifier
-          .fillMaxWidth()
-          .widthIn(max = 600.dp)
-          .padding(horizontal = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
+          .widthIn(max = 560.dp)
+          .padding(horizontal = 14.dp)
+          .testTag("top_status_pill"),
       ) {
-        Box(
-          modifier = Modifier.weight(1f),
-          contentAlignment = Alignment.Center,
-        ) {
-          GlassPill(
-            visible = state.isTopPillVisible,
-            tintAlpha = 0.36f,
-            horizontalPadding = 12.dp,
-            verticalPadding = 6.dp,
-            modifier = Modifier.testTag("top_status_pill"),
-          ) {
         // Left: Flash mode
         Box(
           modifier = Modifier
@@ -597,6 +583,27 @@ private fun CameraViewfinderContent(
           }
         }
 
+        // Smoothcam shortcut icon
+        Box(
+          modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .size(36.dp)
+            .clip(CircleShape)
+            .testTag("smooth_shortcut_button")
+            .clickable {
+              haptic.tick(view)
+              viewModel.setSmoothSheetOpen(true)
+            },
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Tune,
+            contentDescription = stringResource(R.string.cd_smooth_preferences),
+            tint = TextPrimary,
+            modifier = Modifier.size(19.dp),
+          )
+        }
+
         // Right: Chevron quick settings toggle
         Box(
           modifier = Modifier
@@ -616,33 +623,6 @@ private fun CameraViewfinderContent(
             tint = TextPrimary,
             modifier = Modifier.size(22.dp),
           )
-        }
-          }
-        }
-
-        Spacer(modifier = Modifier.width(8.dp))
-
-        // Top-right corner: Serrated gear Fluid Glass button for Smoothcam Settings
-        AnimatedVisibility(
-          visible = state.isTopPillVisible,
-          enter = fadeIn() + scaleIn(initialScale = 0.9f),
-          exit = fadeOut() + scaleOut(targetScale = 0.9f),
-        ) {
-          val smoothPrefsDesc = stringResource(R.string.cd_smooth_preferences)
-          GlassButton(
-            onClick = { viewModel.setSmoothSheetOpen(true) },
-            size = 46.dp,
-            shape = remember { SerratedGearShape(teethCount = 10, valleyRatio = 0.83f) },
-            tintAlpha = 0.36f,
-            modifier = Modifier
-              .testTag("smooth_shortcut_button")
-              .semantics { contentDescription = smoothPrefsDesc },
-          ) {
-            SfGearIcon(
-              tint = TextPrimary,
-              size = 20.dp,
-            )
-          }
         }
       }
 
