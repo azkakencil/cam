@@ -45,6 +45,7 @@ androidxHilt = "1.2.0"
 exifinterface = "1.4.0"
 mlkitSegmentationSelfie = "16.0.0-beta6"
 kotlinxSerializationJson = "1.8.0"
+media3 = "1.11.1"
 
 
 [libraries]
@@ -107,6 +108,7 @@ hilt-navigation-compose = { group = "androidx.hilt", name = "hilt-navigation-com
 androidx-exifinterface = { group = "androidx.exifinterface", name = "exifinterface", version.ref = "exifinterface" }
 mlkit-segmentation-selfie = { group = "com.google.mlkit", name = "segmentation-selfie", version.ref = "mlkitSegmentationSelfie" }
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "kotlinxSerializationJson" }
+androidx-media3-exoplayer = { group = "androidx.media3", name = "media3-exoplayer", version.ref = "media3" }
 
 
 [plugins]

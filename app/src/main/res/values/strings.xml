@@ -110,4 +110,23 @@
     <string name="photo_digital_zoom_hint">Zoom digital — ketajaman optik berkurang</string>
     <string name="stab_section_title">Stabilisasi &amp; Video Otomatis</string>
     <string name="eis_auto_note">Mode Otomatis memutus crop saat kamera diam di tripod (OIS saja) dan mengaktifkan stabilisasi aktif saat bergerak.</string>
+
+    <!-- Navigasi Galeri & Stabilisasi Klip Foto Live -->
+    <string name="gallery_exit_to_camera">Kembali ke kamera</string>
+    <string name="viewer_camera_shortcut">Kamera</string>
+    <string name="cd_gallery_back">Kembali ke kamera</string>
+    <string name="cd_viewer_back">Kembali ke galeri</string>
+    <string name="live_clip_stab_title">Stabilisasi Klip Foto Live</string>
+    <string name="live_clip_stab_subtitle">Redam guncangan ringan giroskop pada klip Foto Live (crop maks 7 persen)</string>
+
+    <!-- Detail & Ketajaman -->
+    <string name="focus_locked_badge">Fokus Terkunci</string>
+    <string name="detail_sharpness_section">Detail &amp; Ketajaman</string>
+    <string name="sharpness_note">Ketajaman tambahan hanya diterapkan saat piksel diolah (LUT/Watermark/Tajam); foto mentah tetap passthrough 100%.</string>
+    <string name="heic_10bit_title">HEIC 10-bit</string>
+    <string name="heic_10bit_subtitle">Gradasi warna HEVC Main10 bila didukung encoder (kembali ke 8-bit otomatis jika tidak)</string>
+    <string name="focus_peaking_title">Focus Peaking</string>
+    <string name="focus_peaking_subtitle">Sorotan tepi kontras tipis di jendela bidik untuk memandu ketajaman fokus (sedikit daya ekstra)</string>
+    <string name="isp_debug_title">Panel Debug ISP Camera2</string>
+    <string name="isp_debug_subtitle">Tampilkan ISO, rana, serta verifikasi Edge &amp; Noise Reduction HAL di layar</string>
 </resources>

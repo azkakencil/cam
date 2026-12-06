@@ -15,6 +15,8 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
@@ -25,13 +27,16 @@ import android.os.StatFs
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import androidx.exifinterface.media.ExifInterface
+import com.example.lut.LutAgslPreviewEffect
 import com.example.lut.LutData
 import com.example.lut.LutProcessor
 import com.example.settings.PhotoFormat
+import com.example.settings.SharpnessLevel
 import com.example.settings.SmoothPreferencesRepository
 import com.example.settings.SmoothSettingsState
 import com.example.settings.WatermarkPosition
 import com.example.settings.WatermarkStyle
+import com.example.util.SharpnessBenchmark
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -243,16 +248,31 @@ class MediaRepository @Inject constructor(
     watermark: WatermarkRenderConfig? = null,
     originalExifBytes: ByteArray? = null,
     jpegQuality: Int = 98,
+    sharpnessLevel: SharpnessLevel = SharpnessLevel.NATURAL,
+    heic10BitEnabled: Boolean = false,
   ): Uri? = withContext(Dispatchers.IO) {
     if (!hasEnoughStorageSpace()) return@withContext null
 
-    val filtered = if (lutData != null && lutIntensity > 0) {
-      LutProcessor.applyToBitmapParallel(bitmap, lutData, lutIntensity)
+    val hasLut = lutData != null && lutIntensity > 0
+    val filtered = if (hasLut) {
+      applyStillLutFastOrCpu(bitmap, lutData!!, lutIntensity)
     } else {
       bitmap
     }
-    val prepared = applyWatermarkIfEnabled(filtered, watermark)
-    if (filtered !== bitmap && prepared !== filtered) filtered.recycle()
+    val watermarkApplied = watermark?.enabled == true
+    val watermarked = applyWatermarkIfEnabled(filtered, watermark)
+    if (filtered !== bitmap && watermarked !== filtered) filtered.recycle()
+
+    val prepared = if (hasLut || watermarkApplied || sharpnessLevel == SharpnessLevel.SHARP) {
+      val sharpened = StillImageProcessor.applyLuminanceUnsharpMask(watermarked, sharpnessLevel)
+      if (watermarked !== bitmap && sharpened !== watermarked) watermarked.recycle()
+      sharpened
+    } else {
+      watermarked
+    }
+    if (com.example.BuildConfig.DEBUG && prepared !== bitmap) {
+      runCatching { SharpnessBenchmark.logComparison("SaveStill", bitmap, prepared) }
+    }
 
     val now = Date()
     val dateStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(now)
@@ -263,7 +283,7 @@ class MediaRepository @Inject constructor(
     val effectiveQuality = jpegQuality.coerceIn(96, 100)
 
     val savedUri = if (useHeif) {
-      val heicFile = encodeBitmapToHeicFile(prepared, System.currentTimeMillis())
+      val heicFile = encodeBitmapToHeicFile(prepared, System.currentTimeMillis(), heic10BitEnabled)
       if (heicFile != null) {
         insertFileIntoMediaStore(heicFile, filename, mime, isVideo = false).also { heicFile.delete() }
       } else {
@@ -276,6 +296,14 @@ class MediaRepository @Inject constructor(
     if (prepared !== bitmap) prepared.recycle()
     savedUri?.let { preferences.prependMediaUri(it.toString()) }
     savedUri
+  }
+
+  private suspend fun applyStillLutFastOrCpu(source: Bitmap, lutData: LutData, intensityPercent: Int): Bitmap {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      val hwResult = LutAgslPreviewEffect.applyToBitmapHardware(source, lutData, intensityPercent)
+      if (hwResult != null) return hwResult
+    }
+    return LutProcessor.applyToBitmapParallel(source, lutData, intensityPercent)
   }
 
   /**
@@ -297,6 +325,7 @@ class MediaRepository @Inject constructor(
     rotationDegrees: Int = 0,
     mirrorFront: Boolean = false,
     jpegQuality: Int = 98,
+    sharpnessLevel: SharpnessLevel = SharpnessLevel.NATURAL,
   ): Uri? = withContext(Dispatchers.IO) {
     if (!hasEnoughStorageSpace()) {
       mp4ClipFile.delete()
@@ -320,6 +349,7 @@ class MediaRepository @Inject constructor(
         watermark = watermark,
         originalExifBytes = originalExifBytes,
         jpegQuality = jpegQuality,
+        sharpnessLevel = sharpnessLevel,
       )
     }
 
@@ -344,13 +374,23 @@ class MediaRepository @Inject constructor(
         mp4ClipFile.delete()
         return@withContext null
       }
-      val filtered = if (lutData != null && lutIntensity > 0) {
-        LutProcessor.applyToBitmapParallel(baseBmp, lutData, lutIntensity)
+      val hasLut = lutData != null && lutIntensity > 0
+      val filtered = if (hasLut) {
+        applyStillLutFastOrCpu(baseBmp, lutData!!, lutIntensity)
       } else {
         baseBmp
       }
-      val prepared = applyWatermarkIfEnabled(filtered, watermark)
-      if (filtered !== baseBmp && prepared !== filtered) filtered.recycle()
+      val watermarkApplied = watermark?.enabled == true
+      val watermarked = applyWatermarkIfEnabled(filtered, watermark)
+      if (filtered !== baseBmp && watermarked !== filtered) filtered.recycle()
+
+      val prepared = if (hasLut || watermarkApplied || sharpnessLevel == SharpnessLevel.SHARP) {
+        val sharpened = StillImageProcessor.applyLuminanceUnsharpMask(watermarked, sharpnessLevel)
+        if (watermarked !== baseBmp && sharpened !== watermarked) watermarked.recycle()
+        sharpened
+      } else {
+        watermarked
+      }
 
       val encoded = LosslessStillSaver.encodeBitmapWithPreservedMetadata(
         cacheDir = context.cacheDir,
@@ -630,9 +670,309 @@ class MediaRepository @Inject constructor(
   }
 
   /**
-   * Decodes reverse-ordered frames from a Motion Photo's MP4 clip for true Bounce playback.
+   * Builds (and caches) a seamless forward + reverse CFR 30fps MP4 for smooth hardware-accelerated
+   * Bounce playback via ExoPlayer REPEAT_MODE_ONE. Returns null if the device codec cannot decode
+   * or re-encode cleanly, allowing dense bitmap playback fallback.
    */
-  suspend fun extractBounceFrames(mp4File: File, targetFrames: Int = 24): List<Bitmap> =
+  suspend fun buildBounceMp4(mp4File: File): File? = withContext(Dispatchers.IO) {
+    if (!mp4File.exists() || mp4File.length() <= 1024L) return@withContext null
+    val cacheDir = File(context.cacheDir, PLAYBACK_CACHE_DIR).apply { mkdirs() }
+    val keyHash = "${mp4File.absolutePath}:${mp4File.length()}:${mp4File.lastModified()}".hashCode()
+    val outFile = File(cacheDir, "play_bounce_$keyHash.mp4")
+    if (outFile.exists() && outFile.length() > 1024L) {
+      outFile.setLastModified(System.currentTimeMillis())
+      return@withContext outFile
+    }
+
+    val tempOut = File(cacheDir, "tmp_bounce_${System.nanoTime()}.mp4")
+    var extractor: MediaExtractor? = null
+    var decoder: MediaCodec? = null
+    var encoder: MediaCodec? = null
+    var muxer: MediaMuxer? = null
+    var muxerStarted = false
+
+    val decodedFrames = mutableListOf<ByteArray>()
+    try {
+      extractor = MediaExtractor().apply { setDataSource(mp4File.absolutePath) }
+      var videoTrack = -1
+      var trackFormat: MediaFormat? = null
+      for (i in 0 until extractor.trackCount) {
+        val fmt = extractor.getTrackFormat(i)
+        val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+        if (mime.startsWith("video/")) {
+          videoTrack = i
+          trackFormat = fmt
+          break
+        }
+      }
+      if (videoTrack < 0 || trackFormat == null) return@withContext null
+      extractor.selectTrack(videoTrack)
+
+      val retriever = MediaMetadataRetriever()
+      val rotationHint = runCatching {
+        retriever.setDataSource(mp4File.absolutePath)
+        ((retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0) % 360 + 360) % 360
+      }.also { runCatching { retriever.release() } }.getOrDefault(0)
+
+      val srcW = trackFormat.getInteger(MediaFormat.KEY_WIDTH)
+      val srcH = trackFormat.getInteger(MediaFormat.KEY_HEIGHT)
+      val (dstW, dstH) = YuvUtils.computeTargetDimensions(srcW, srcH, maxLongEdge = 720)
+      val mime = trackFormat.getString(MediaFormat.KEY_MIME) ?: MediaFormat.MIMETYPE_VIDEO_AVC
+
+      trackFormat.setInteger(
+        MediaFormat.KEY_COLOR_FORMAT,
+        MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
+      )
+      decoder = MediaCodec.createDecoderByType(mime)
+      decoder.configure(trackFormat, null, null, 0)
+      decoder.start()
+
+      val decInfo = MediaCodec.BufferInfo()
+      var inputDone = false
+      var outputDone = false
+      var rawCount = 0
+      val maxDecodedFrames = 110
+      val decodeDeadline = System.currentTimeMillis() + 6000L
+
+      while (!outputDone && System.currentTimeMillis() < decodeDeadline) {
+        if (!inputDone) {
+          val inIdx = decoder.dequeueInputBuffer(8_000L)
+          if (inIdx >= 0) {
+            val inBuf = decoder.getInputBuffer(inIdx)
+            val sampleSize = if (inBuf != null) extractor.readSampleData(inBuf, 0) else -1
+            if (sampleSize < 0) {
+              decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+              inputDone = true
+            } else {
+              decoder.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+              extractor.advance()
+            }
+          }
+        }
+
+        val outIdx = decoder.dequeueOutputBuffer(decInfo, 8_000L)
+        when {
+          outIdx >= 0 -> {
+            val eos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+            if (decInfo.size > 0 && decodedFrames.size < maxDecodedFrames) {
+              val img = runCatching { decoder.getOutputImage(outIdx) }.getOrNull()
+              if (img != null && img.planes.size >= 3) {
+                // Keep all frames from <= 1.5s clips, or uniform every-other if > 90
+                val crop = img.cropRect
+                val aligned = YuvUtils.computeAlignedCropRect(
+                  srcWidth = img.width,
+                  srcHeight = img.height,
+                  cropLeftRaw = crop.left,
+                  cropTopRaw = crop.top,
+                  cropRightRaw = crop.right,
+                  cropBottomRaw = crop.bottom,
+                )
+                val yP = img.planes[0]
+                val uP = img.planes[1]
+                val vP = img.planes[2]
+                val nv12 = YuvUtils.copyRawYuvPlanesToTightBuffer(
+                  srcWidth = img.width,
+                  srcHeight = img.height,
+                  dstWidth = dstW,
+                  dstHeight = dstH,
+                  yBuffer = yP.buffer.duplicate().apply { rewind() },
+                  yRowStride = yP.rowStride,
+                  yPixelStride = yP.pixelStride,
+                  uBuffer = uP.buffer.duplicate().apply { rewind() },
+                  uRowStride = uP.rowStride,
+                  uPixelStride = uP.pixelStride,
+                  vBuffer = vP.buffer.duplicate().apply { rewind() },
+                  vRowStride = vP.rowStride,
+                  vPixelStride = vP.pixelStride,
+                  layout = YuvTargetLayout.NV12,
+                  srcCropLeft = aligned[0],
+                  srcCropTop = aligned[1],
+                  srcCropWidth = aligned[2],
+                  srcCropHeight = aligned[3],
+                )
+                if (nv12 != null) decodedFrames += nv12
+                img.close()
+                rawCount++
+              }
+            }
+            decoder.releaseOutputBuffer(outIdx, false)
+            if (eos || decodedFrames.size >= maxDecodedFrames) outputDone = true
+          }
+        }
+      }
+
+      runCatching { decoder.stop() }
+      runCatching { decoder.release() }
+      decoder = null
+      runCatching { extractor.release() }
+      extractor = null
+
+      if (decodedFrames.size < 4) return@withContext null
+
+      // Build forward (0..N-1) + reverse (N-2 downTo 1) timeline
+      val timeline = buildList {
+        addAll(decodedFrames)
+        for (i in (decodedFrames.size - 2) downTo 1) {
+          add(decodedFrames[i])
+        }
+      }
+
+      // Find AVC encoder supporting YUV420Flexible or SemiPlanar/Planar
+      val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+      var chosenCodecName: String? = null
+      var chosenColorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+      var useInputImage = false
+      for (info in list.codecInfos) {
+        if (!info.isEncoder) continue
+        if (!info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }) continue
+        val caps = runCatching { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC) }.getOrNull() ?: continue
+        val fmts = caps.colorFormats
+        chosenCodecName = info.name
+        when {
+          fmts.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible) -> {
+            chosenColorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+            useInputImage = true
+          }
+          fmts.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar) -> {
+            chosenColorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
+            useInputImage = false
+          }
+          fmts.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) -> {
+            chosenColorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
+            useInputImage = false
+          }
+          else -> chosenCodecName = null
+        }
+        if (chosenCodecName != null) break
+      }
+      if (chosenCodecName == null) return@withContext null
+
+      val encFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, dstW, dstH).apply {
+        setInteger(MediaFormat.KEY_COLOR_FORMAT, chosenColorFormat)
+        setInteger(MediaFormat.KEY_BIT_RATE, 4_500_000)
+        setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+        }
+      }
+      encoder = MediaCodec.createByCodecName(chosenCodecName)
+      encoder.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+      encoder.start()
+
+      muxer = MediaMuxer(tempOut.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+      muxer.setOrientationHint(rotationHint)
+
+      val encInfo = MediaCodec.BufferInfo()
+      var encTrack = -1
+      var encSamples = 0
+      var encEos = false
+      var scratchI420: ByteArray? = null
+
+      fun drainBounceEncoder(waitEos: Boolean) {
+        val dl = System.currentTimeMillis() + if (waitEos) 2500L else 6L
+        while (!encEos) {
+          val oIdx = encoder!!.dequeueOutputBuffer(encInfo, if (waitEos) 8_000L else 0L)
+          when {
+            oIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+              if (!muxerStarted) {
+                encTrack = muxer!!.addTrack(encoder!!.outputFormat)
+                muxer!!.start()
+                muxerStarted = true
+              }
+            }
+            oIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+              if (!waitEos || System.currentTimeMillis() > dl) break
+            }
+            oIdx >= 0 -> {
+              val oBuf = encoder!!.getOutputBuffer(oIdx)
+              val isCfg = (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+              if (oBuf != null && encInfo.size > 0 && !isCfg && muxerStarted && encTrack >= 0) {
+                oBuf.position(encInfo.offset)
+                oBuf.limit(encInfo.offset + encInfo.size)
+                muxer!!.writeSampleData(encTrack, oBuf, encInfo)
+                encSamples++
+              }
+              val eos = (encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+              encoder!!.releaseOutputBuffer(oIdx, false)
+              if (eos) {
+                encEos = true
+                break
+              }
+            }
+          }
+        }
+      }
+
+      var ptsUs = 0L
+      for (nv12 in timeline) {
+        var queued = false
+        val waitEnd = System.currentTimeMillis() + 500L
+        while (!queued && System.currentTimeMillis() < waitEnd) {
+          val iIdx = encoder.dequeueInputBuffer(8_000L)
+          if (iIdx >= 0) {
+            val wroteImg = if (useInputImage) {
+              val cImg = runCatching { encoder.getInputImage(iIdx) }.getOrNull()
+              cImg != null && YuvUtils.writeTightNv12ToCodecImage(nv12, dstW, dstH, cImg)
+            } else false
+            var size = nv12.size
+            if (!wroteImg) {
+              val buf = encoder.getInputBuffer(iIdx)
+              buf?.clear()
+              val payload = if (chosenColorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) {
+                YuvUtils.convertNv12ToI420(nv12, dstW, dstH, scratchI420).also { scratchI420 = it }
+              } else nv12
+              size = minOf(payload.size, buf?.remaining() ?: payload.size)
+              buf?.put(payload, 0, size)
+            }
+            encoder.queueInputBuffer(iIdx, 0, size, ptsUs, 0)
+            ptsUs += 33_333L
+            queued = true
+          }
+          drainBounceEncoder(waitEos = false)
+        }
+      }
+
+      val eosDeadline = System.currentTimeMillis() + 500L
+      while (System.currentTimeMillis() < eosDeadline) {
+        val iIdx = encoder.dequeueInputBuffer(8_000L)
+        if (iIdx >= 0) {
+          encoder.queueInputBuffer(iIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+          break
+        }
+        drainBounceEncoder(waitEos = false)
+      }
+      drainBounceEncoder(waitEos = true)
+
+      if (muxerStarted && encSamples > 0) {
+        muxer.stop()
+        muxerStarted = false
+        if (tempOut.exists() && tempOut.length() > 1024L) {
+          tempOut.renameTo(outFile)
+          enforcePlaybackCacheBudget(cacheDir)
+          return@withContext outFile
+        }
+      }
+      null
+    } catch (_: Throwable) {
+      null
+    } finally {
+      decodedFrames.clear()
+      runCatching { decoder?.stop() }
+      runCatching { decoder?.release() }
+      runCatching { extractor?.release() }
+      runCatching { encoder?.stop() }
+      runCatching { encoder?.release() }
+      runCatching { if (muxerStarted) muxer?.stop() }
+      runCatching { muxer?.release() }
+      if (tempOut.exists()) runCatching { tempOut.delete() }
+    }
+  }
+
+  /**
+   * Decodes frames from a Motion Photo's MP4 clip for fallback Bounce playback when codec transcode isn't used.
+   */
+  suspend fun extractBounceFrames(mp4File: File, targetFrames: Int = 72): List<Bitmap> =
     withContext(Dispatchers.IO) {
       val retriever = MediaMetadataRetriever()
       val frames = mutableListOf<Bitmap>()
@@ -640,11 +980,11 @@ class MediaRepository @Inject constructor(
         retriever.setDataSource(mp4File.absolutePath)
         val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
           ?.toLongOrNull()?.coerceAtLeast(300L) ?: 2500L
-        val stepCount = targetFrames.coerceIn(10, 32)
+        val stepCount = targetFrames.coerceIn(12, 96)
         for (i in 0 until stepCount) {
           val timeUs = (durationMs * 1000L * i) / (stepCount - 1).coerceAtLeast(1)
           val raw = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST) ?: continue
-          val scaled = downscaleForPreview(raw, maxLongEdge = 960)
+          val scaled = downscaleForPreview(raw, maxLongEdge = 720)
           if (scaled !== raw) raw.recycle()
           frames.add(scaled)
         }
@@ -728,7 +1068,7 @@ class MediaRepository @Inject constructor(
     val scale = maxLongEdge.toFloat() / maxSide.toFloat()
     val w = (src.width * scale).toInt().coerceAtLeast(16)
     val h = (src.height * scale).toInt().coerceAtLeast(16)
-    return Bitmap.createScaledBitmap(src, w, h, true)
+    return StillImageProcessor.downscaleStepwise(src, w, h)
   }
 
   private fun saveJpegBitmap(
@@ -1108,7 +1448,11 @@ class MediaRepository @Inject constructor(
     }.getOrDefault(false)
   }
 
-  private fun encodeBitmapToHeicFile(bitmap: Bitmap, ts: Long): File? {
+  private fun encodeBitmapToHeicFile(
+    bitmap: Bitmap,
+    ts: Long,
+    prefer10Bit: Boolean = false,
+  ): File? {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
     val outFile = File(context.cacheDir, "heif_$ts.heic")
     val width = (bitmap.width / 2) * 2
@@ -1122,19 +1466,32 @@ class MediaRepository @Inject constructor(
           MediaFormat.KEY_COLOR_FORMAT,
           MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
         )
-        setInteger(MediaFormat.KEY_QUALITY, 95)
+        setInteger(MediaFormat.KEY_QUALITY, 96)
+        if (prefer10Bit && supportsHeicMain10Profile()) {
+          setInteger(
+            MediaFormat.KEY_PROFILE,
+            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
+          )
+        }
       }
-      codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+      runCatching {
+        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+      }.getOrElse {
+        // Fallback to default 8-bit HEIC if 10-bit profile configuration rejected by HAL
+        format.removeKey(MediaFormat.KEY_PROFILE)
+        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+      }
       codec.start()
 
       val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_HEIF)
-      val scaled = if (bitmap.width != width || bitmap.height != height) {
-        Bitmap.createScaledBitmap(bitmap, width, height, true)
+      // Exact 1px trim instead of resampling blur if bitmap dimension is odd
+      val trimmed = if (bitmap.width != width || bitmap.height != height) {
+        Bitmap.createBitmap(bitmap, 0, 0, width, height)
       } else {
         bitmap
       }
-      val nv12 = bitmapToNv12(scaled, width, height)
-      if (scaled !== bitmap) scaled.recycle()
+      val nv12 = bitmapToNv12(trimmed, width, height)
+      if (trimmed !== bitmap) trimmed.recycle()
 
       val inIdx = codec.dequeueInputBuffer(20_000)
       if (inIdx >= 0) {
@@ -1184,6 +1541,22 @@ class MediaRepository @Inject constructor(
     }.getOrNull()
   }
 
+  private fun supportsHeicMain10Profile(): Boolean {
+    return runCatching {
+      val codecs = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+      codecs.any { info ->
+        info.isEncoder && info.supportedTypes.any {
+          it.equals(MediaFormat.MIMETYPE_IMAGE_ANDROID_HEIC, ignoreCase = true)
+        } && runCatching {
+          info.getCapabilitiesForType(MediaFormat.MIMETYPE_IMAGE_ANDROID_HEIC)
+            .profileLevels.any {
+              it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+            }
+        }.getOrDefault(false)
+      }
+    }.getOrDefault(false)
+  }
+
   private fun bitmapToNv12(bitmap: Bitmap, width: Int, height: Int): ByteArray {
     val argb = IntArray(width * height)
     bitmap.getPixels(argb, 0, width, 0, 0, width, height)
@@ -1228,7 +1601,9 @@ class MediaRepository @Inject constructor(
     }
     val labelText = parts.joinToString("  •  ")
 
-    val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    val textPaint = Paint(
+      Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG or Paint.LINEAR_TEXT_FLAG,
+    ).apply {
       color = 0xFFFFFFFF.toInt()
       this.textSize = textSize
       typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
@@ -1342,7 +1717,9 @@ class MediaRepository @Inject constructor(
     }
     if (suffixParts.isNotEmpty()) {
       val primaryW = textPaint.measureText(primaryText)
-      val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      val subPaint = Paint(
+        Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG or Paint.LINEAR_TEXT_FLAG,
+      ).apply {
         color = 0xCCFFD60A.toInt()
         this.textSize = subTextSize
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)

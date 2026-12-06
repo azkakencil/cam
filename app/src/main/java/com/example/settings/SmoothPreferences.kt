@@ -80,8 +80,14 @@ enum class PhotoQualityPreset(val label: String, val jpegQuality: Int) {
 }
 
 enum class VideoResolutionOption(val label: String) {
+  AUTO("Otomatis"),
   FHD_1080P("1080p"),
   UHD_4K("4K"),
+}
+
+enum class SharpnessLevel(val label: String) {
+  NATURAL("Alami"),
+  SHARP("Tajam"),
 }
 
 enum class VideoPriority(val label: String) {
@@ -129,6 +135,7 @@ data class SmoothSettingsState(
   val liveAudioEnabled: Boolean = false,
   val saveSeparateLiveVideo: Boolean = false,
   val liveHoldStillHintEnabled: Boolean = true,
+  val liveClipStabilizationEnabled: Boolean = true,
   val aspectRatio: AspectRatioOption = AspectRatioOption.RATIO_4_3,
   val showGrid: Boolean = true,
   val showHorizonLevel: Boolean = true,
@@ -139,7 +146,11 @@ data class SmoothSettingsState(
   val autoNightModeEnabled: Boolean = true,
   val smartHoldStillEnabled: Boolean = true,
   val maxResolutionEnabled: Boolean = false,
-  val videoResolution: VideoResolutionOption = VideoResolutionOption.FHD_1080P,
+  val sharpnessLevel: SharpnessLevel = SharpnessLevel.NATURAL,
+  val heic10BitEnabled: Boolean = false,
+  val focusPeakingEnabled: Boolean = false,
+  val showIspDebugBadge: Boolean = false,
+  val videoResolution: VideoResolutionOption = VideoResolutionOption.AUTO,
   val videoPriority: VideoPriority = VideoPriority.STABILIZATION,
   val saveSpaceHevcEnabled: Boolean = false,
   val hdr10VideoEnabled: Boolean = false,
@@ -174,6 +185,7 @@ class SmoothPreferencesRepository @Inject constructor(
     val LIVE_AUDIO = booleanPreferencesKey("live_audio_enabled")
     val LIVE_SEPARATE_VIDEO = booleanPreferencesKey("live_separate_video")
     val LIVE_HOLD_HINT = booleanPreferencesKey("live_hold_still_hint")
+    val LIVE_CLIP_STAB = booleanPreferencesKey("live_clip_stabilization_enabled")
     val ASPECT_RATIO = stringPreferencesKey("aspect_ratio")
     val SHOW_GRID = booleanPreferencesKey("show_grid")
     val SHOW_HORIZON = booleanPreferencesKey("show_horizon")
@@ -184,6 +196,10 @@ class SmoothPreferencesRepository @Inject constructor(
     val AUTO_NIGHT_MODE = booleanPreferencesKey("auto_night_mode_enabled")
     val SMART_HOLD_STILL = booleanPreferencesKey("smart_hold_still_enabled")
     val MAX_RESOLUTION = booleanPreferencesKey("max_resolution_enabled")
+    val SHARPNESS_LEVEL = stringPreferencesKey("sharpness_level")
+    val HEIC_10_BIT = booleanPreferencesKey("heic_10_bit_enabled")
+    val FOCUS_PEAKING = booleanPreferencesKey("focus_peaking_enabled")
+    val SHOW_ISP_DEBUG = booleanPreferencesKey("show_isp_debug_badge")
     val VIDEO_RESOLUTION = stringPreferencesKey("video_resolution")
     val VIDEO_PRIORITY = stringPreferencesKey("video_priority")
     val SAVE_SPACE_HEVC = booleanPreferencesKey("save_space_hevc")
@@ -240,6 +256,7 @@ class SmoothPreferencesRepository @Inject constructor(
       liveAudioEnabled = prefs[Keys.LIVE_AUDIO] ?: false,
       saveSeparateLiveVideo = prefs[Keys.LIVE_SEPARATE_VIDEO] ?: false,
       liveHoldStillHintEnabled = prefs[Keys.LIVE_HOLD_HINT] ?: true,
+      liveClipStabilizationEnabled = prefs[Keys.LIVE_CLIP_STAB] ?: true,
       aspectRatio = prefs[Keys.ASPECT_RATIO]?.let { runCatching { AspectRatioOption.valueOf(it) }.getOrNull() }
         ?: AspectRatioOption.RATIO_4_3,
       showGrid = prefs[Keys.SHOW_GRID] ?: true,
@@ -253,8 +270,13 @@ class SmoothPreferencesRepository @Inject constructor(
       autoNightModeEnabled = prefs[Keys.AUTO_NIGHT_MODE] ?: true,
       smartHoldStillEnabled = prefs[Keys.SMART_HOLD_STILL] ?: true,
       maxResolutionEnabled = prefs[Keys.MAX_RESOLUTION] ?: false,
+      sharpnessLevel = prefs[Keys.SHARPNESS_LEVEL]?.let { runCatching { SharpnessLevel.valueOf(it) }.getOrNull() }
+        ?: SharpnessLevel.NATURAL,
+      heic10BitEnabled = prefs[Keys.HEIC_10_BIT] ?: false,
+      focusPeakingEnabled = prefs[Keys.FOCUS_PEAKING] ?: false,
+      showIspDebugBadge = prefs[Keys.SHOW_ISP_DEBUG] ?: false,
       videoResolution = prefs[Keys.VIDEO_RESOLUTION]?.let { runCatching { VideoResolutionOption.valueOf(it) }.getOrNull() }
-        ?: VideoResolutionOption.FHD_1080P,
+        ?: VideoResolutionOption.AUTO,
       videoPriority = prefs[Keys.VIDEO_PRIORITY]?.let { runCatching { VideoPriority.valueOf(it) }.getOrNull() }
         ?: VideoPriority.STABILIZATION,
       saveSpaceHevcEnabled = prefs[Keys.SAVE_SPACE_HEVC] ?: false,
@@ -394,6 +416,10 @@ class SmoothPreferencesRepository @Inject constructor(
     context.softCamDataStore.edit { it[Keys.LIVE_HOLD_HINT] = enabled }
   }
 
+  suspend fun updateLiveClipStabilizationEnabled(enabled: Boolean) {
+    context.softCamDataStore.edit { it[Keys.LIVE_CLIP_STAB] = enabled }
+  }
+
   suspend fun updateAspectRatio(option: AspectRatioOption) {
     context.softCamDataStore.edit { it[Keys.ASPECT_RATIO] = option.name }
   }
@@ -432,6 +458,22 @@ class SmoothPreferencesRepository @Inject constructor(
 
   suspend fun updateMaxResolutionEnabled(enabled: Boolean) {
     context.softCamDataStore.edit { it[Keys.MAX_RESOLUTION] = enabled }
+  }
+
+  suspend fun updateSharpnessLevel(level: SharpnessLevel) {
+    context.softCamDataStore.edit { it[Keys.SHARPNESS_LEVEL] = level.name }
+  }
+
+  suspend fun updateHeic10BitEnabled(enabled: Boolean) {
+    context.softCamDataStore.edit { it[Keys.HEIC_10_BIT] = enabled }
+  }
+
+  suspend fun updateFocusPeakingEnabled(enabled: Boolean) {
+    context.softCamDataStore.edit { it[Keys.FOCUS_PEAKING] = enabled }
+  }
+
+  suspend fun updateShowIspDebugBadge(enabled: Boolean) {
+    context.softCamDataStore.edit { it[Keys.SHOW_ISP_DEBUG] = enabled }
   }
 
   suspend fun updateVideoResolution(resolution: VideoResolutionOption) {

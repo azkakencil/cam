@@ -15,25 +15,34 @@ import android.media.MediaRecorder
 import android.os.Build
 import androidx.camera.core.ImageProxy
 import androidx.core.content.ContextCompat
+import com.example.camera.GyroSample
 import com.example.lut.LutData
 import com.example.lut.LutProcessor
+import com.example.settings.SharpnessLevel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.nio.ByteBuffer
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 enum class LiveCaptureState {
   IDLE,
@@ -51,8 +60,308 @@ data class EncodedLiveClip(
 )
 
 /**
+ * Drift-free constant frame rate sampler targeting 30fps (33.33ms nominal grid).
+ * Avoids throwing away jittery 30fps frames while downsampling 60fps feeds cleanly.
+ */
+class CfrFrameSampler(
+  private val targetIntervalNs: Long = 33_333_333L,
+  private val toleranceNs: Long = 5_000_000L,
+) {
+  private var nextTargetNs: Long = 0L
+
+  fun reset() {
+    nextTargetNs = 0L
+  }
+
+  fun shouldAccept(sensorTsNs: Long): Boolean {
+    if (sensorTsNs <= 0L) return false
+    val currentTarget = nextTargetNs
+    if (currentTarget == 0L) {
+      nextTargetNs = sensorTsNs + targetIntervalNs
+      return true
+    }
+    // Clock discontinuity / large rewind
+    if (sensorTsNs < currentTarget - targetIntervalNs * 4L) {
+      nextTargetNs = sensorTsNs + targetIntervalNs
+      return true
+    }
+    // Frame arrived too early for this slot (e.g. 60fps intermediate frame)
+    if (sensorTsNs < currentTarget - toleranceNs) {
+      return false
+    }
+    // Re-anchor smoothly if stream paused/gapped > 2 intervals; otherwise advance fixed grid
+    if (sensorTsNs - currentTarget > targetIntervalNs * 2L) {
+      nextTargetNs = sensorTsNs + targetIntervalNs
+    } else {
+      nextTargetNs = currentTarget + targetIntervalNs
+    }
+    return true
+  }
+}
+
+data class TimedFrameRef(
+  val index: Int,
+  val timestampNs: Long,
+)
+
+data class CfrSlotFrame(
+  val sourceIndex: Int,
+  val ptsUs: Long,
+  val isDuplicate: Boolean,
+)
+
+data class CfrTimelineResult(
+  val slots: List<CfrSlotFrame>,
+  val presentationTimestampUs: Long,
+)
+
+/**
+ * Resamples variable-interval sensor frames onto a strictly monotonic 30fps CFR grid (33,333 us/slot).
+ * Bridges single dropped frames with at most [maxConsecutiveDuplicates] frame holds without stalling on big gaps.
+ */
+object CfrFrameResampler {
+  const val DEFAULT_FRAME_DURATION_US = 33_333L
+
+  fun resampleToCfr(
+    frames: List<TimedFrameRef>,
+    shutterTimestampNs: Long,
+    frameDurationUs: Long = DEFAULT_FRAME_DURATION_US,
+    maxConsecutiveDuplicates: Int = 2,
+  ): CfrTimelineResult {
+    if (frames.isEmpty()) return CfrTimelineResult(emptyList(), 0L)
+    if (frames.size == 1) {
+      return CfrTimelineResult(
+        slots = listOf(CfrSlotFrame(sourceIndex = frames[0].index, ptsUs = 0L, isDuplicate = false)),
+        presentationTimestampUs = 0L,
+      )
+    }
+
+    val sorted = frames.sortedBy { it.timestampNs }
+    val intervalNs = frameDurationUs * 1000L
+    val baseNs = sorted.first().timestampNs
+    val endNs = sorted.last().timestampNs
+    val halfSlotNs = intervalNs / 2L
+
+    val slots = ArrayList<CfrSlotFrame>(sorted.size + 8)
+    var slotPtsUs = 0L
+    var targetNs = baseNs
+    var cursor = 0
+    var lastSourceIdx = -1
+    var dupStreak = 0
+
+    // Track source frame closest to real shutter timestamp to compute exact main-frame PTS
+    var bestShutterSourceIdx = sorted.first().index
+    var bestShutterDiff = Long.MAX_VALUE
+    for (f in sorted) {
+      val diff = abs(f.timestampNs - shutterTimestampNs)
+      if (diff < bestShutterDiff) {
+        bestShutterDiff = diff
+        bestShutterSourceIdx = f.index
+      }
+    }
+    var shutterSlotPtsUs = -1L
+
+    var guard = 0
+    while (targetNs <= endNs + halfSlotNs && guard < sorted.size * 3 + 32) {
+      guard++
+      while (cursor + 1 < sorted.size &&
+        abs(sorted[cursor + 1].timestampNs - targetNs) <= abs(sorted[cursor].timestampNs - targetNs)
+      ) {
+        cursor++
+      }
+      val chosen = sorted[cursor]
+      val isDup = chosen.index == lastSourceIdx
+      if (isDup && dupStreak >= maxConsecutiveDuplicates) {
+        // Long camera gap: jump to the next newer real frame without emitting endless frozen frames
+        val nextRealIdx = (cursor + 1).coerceAtMost(sorted.lastIndex)
+        if (nextRealIdx == cursor) break
+        cursor = nextRealIdx
+        val nextFrame = sorted[cursor]
+        targetNs = nextFrame.timestampNs + intervalNs
+        slots += CfrSlotFrame(sourceIndex = nextFrame.index, ptsUs = slotPtsUs, isDuplicate = false)
+        if (nextFrame.index == bestShutterSourceIdx && shutterSlotPtsUs < 0L) {
+          shutterSlotPtsUs = slotPtsUs
+        }
+        lastSourceIdx = nextFrame.index
+        dupStreak = 0
+        slotPtsUs += frameDurationUs
+        continue
+      }
+
+      slots += CfrSlotFrame(
+        sourceIndex = chosen.index,
+        ptsUs = slotPtsUs,
+        isDuplicate = isDup,
+      )
+      if (chosen.index == bestShutterSourceIdx && shutterSlotPtsUs < 0L) {
+        shutterSlotPtsUs = slotPtsUs
+      }
+      if (isDup) {
+        dupStreak++
+      } else {
+        dupStreak = 0
+        lastSourceIdx = chosen.index
+      }
+      slotPtsUs += frameDurationUs
+      targetNs += intervalNs
+    }
+
+    val maxPts = slots.lastOrNull()?.ptsUs?.coerceAtLeast(0L) ?: 0L
+    val finalPresentationPtsUs = if (shutterSlotPtsUs >= 0L) {
+      val matchedFrameNs = sorted.firstOrNull { it.index == bestShutterSourceIdx }?.timestampNs ?: shutterTimestampNs
+      val subFrameDeltaUs = ((shutterTimestampNs - matchedFrameNs) / 1000L)
+        .coerceIn(-frameDurationUs / 2L, frameDurationUs / 2L)
+      (shutterSlotPtsUs + subFrameDeltaUs).coerceIn(0L, maxPts.coerceAtLeast(1L))
+    } else {
+      ((shutterTimestampNs - baseNs) / 1000L).coerceIn(0L, maxPts.coerceAtLeast(1L))
+    }
+
+    return CfrTimelineResult(
+      slots = slots,
+      presentationTimestampUs = finalPresentationPtsUs,
+    )
+  }
+}
+
+data class GyroStabilizationWindow(
+  val cropLeft: Int,
+  val cropTop: Int,
+  val cropWidth: Int,
+  val cropHeight: Int,
+  val active: Boolean,
+)
+
+/**
+ * Lightweight gyro crop-and-shift stabilizer for Live Photo NV12 frames.
+ * Leaves 0% crop when handheld motion is stationary and limits crop margin to <= 7% total trim.
+ */
+object LiveClipGyroStabilizer {
+  private const val MAX_TOTAL_TRIM_RATIO = 0.07f
+  private const val STATIONARY_RMS_RAD_PER_SEC = 0.08f
+  private const val RAD_TO_PIXELS_GAIN = 0.35f
+
+  fun computeStabilizationWindow(
+    width: Int,
+    height: Int,
+    gyroSamples: List<GyroSample>,
+    frameTimestampNs: Long,
+  ): GyroStabilizationWindow {
+    val evenW = (width / 2) * 2
+    val evenH = (height / 2) * 2
+    if (evenW < 32 || evenH < 32 || gyroSamples.size < 2) {
+      return GyroStabilizationWindow(0, 0, evenW, evenH, active = false)
+    }
+
+    var sumSq = 0.0
+    for (s in gyroSamples) {
+      val mag = hypot(s.gx.toDouble(), s.gy.toDouble())
+      sumSq += mag * mag
+    }
+    val rms = sqrt(sumSq / gyroSamples.size).toFloat()
+    if (rms < STATIONARY_RMS_RAD_PER_SEC) {
+      return GyroStabilizationWindow(0, 0, evenW, evenH, active = false)
+    }
+
+    // Reserve symmetric <= 3.5% margin per side (total crop reduction <= 7%)
+    val trimW = (((evenW * MAX_TOTAL_TRIM_RATIO).roundToInt()) / 2) * 2
+    val trimH = (((evenH * MAX_TOTAL_TRIM_RATIO).roundToInt()) / 2) * 2
+    val maxMarginX = (trimW / 2).coerceAtLeast(0)
+    val maxMarginY = (trimH / 2).coerceAtLeast(0)
+    val cropW = (evenW - trimW).coerceAtLeast(16)
+    val cropH = (evenH - trimH).coerceAtLeast(16)
+    if (maxMarginX < 2 || maxMarginY < 2) {
+      return GyroStabilizationWindow(0, 0, evenW, evenH, active = false)
+    }
+
+    // High-pass estimate around frameTimestampNs (~0.35s local gyro burst minus slow pan baseline)
+    var avgGx = 0f
+    var avgGy = 0f
+    for (s in gyroSamples) {
+      avgGx += s.gx
+      avgGy += s.gy
+    }
+    avgGx /= gyroSamples.size.toFloat()
+    avgGy /= gyroSamples.size.toFloat()
+
+    var shiftRadX = 0f
+    var shiftRadY = 0f
+    for (i in 1 until gyroSamples.size) {
+      val prev = gyroSamples[i - 1]
+      val curr = gyroSamples[i]
+      if (curr.timestampNs > frameTimestampNs) break
+      if (curr.timestampNs < frameTimestampNs - 350_000_000L) continue
+      val dt = ((curr.timestampNs - prev.timestampNs).coerceIn(0L, 50_000_000L)) / 1_000_000_000f
+      shiftRadX += (curr.gy - avgGy) * dt
+      shiftRadY += (curr.gx - avgGx) * dt
+    }
+
+    val offsetPxX = (-shiftRadX * evenW * RAD_TO_PIXELS_GAIN).roundToInt().coerceIn(-maxMarginX, maxMarginX)
+    val offsetPxY = (-shiftRadY * evenH * RAD_TO_PIXELS_GAIN).roundToInt().coerceIn(-maxMarginY, maxMarginY)
+    val left = (((maxMarginX + offsetPxX) / 2) * 2).coerceIn(0, (evenW - cropW).coerceAtLeast(0))
+    val top = (((maxMarginY + offsetPxY) / 2) * 2).coerceIn(0, (evenH - cropH).coerceAtLeast(0))
+
+    return GyroStabilizationWindow(
+      cropLeft = left,
+      cropTop = top,
+      cropWidth = cropW,
+      cropHeight = cropH,
+      active = true,
+    )
+  }
+
+  fun cropAndScaleNv12(
+    srcNv12: ByteArray,
+    width: Int,
+    height: Int,
+    window: GyroStabilizationWindow,
+    dstOut: ByteArray,
+  ) {
+    if (!window.active || (window.cropWidth == width && window.cropHeight == height && window.cropLeft == 0 && window.cropTop == 0)) {
+      System.arraycopy(srcNv12, 0, dstOut, 0, min(srcNv12.size, dstOut.size))
+      return
+    }
+    val cropL = window.cropLeft
+    val cropT = window.cropTop
+    val cropW = window.cropWidth
+    val cropH = window.cropHeight
+    val ySize = width * height
+
+    // Nearest/integer-scaled Y plane copy
+    for (dy in 0 until height) {
+      val sy = cropT + (dy * cropH) / height
+      val srcRow = sy * width
+      val dstRow = dy * width
+      for (dx in 0 until width) {
+        val sx = cropL + (dx * cropW) / width
+        dstOut[dstRow + dx] = srcNv12[srcRow + sx]
+      }
+    }
+
+    // UV interleaved plane (NV12)
+    val dstChromaW = width / 2
+    val dstChromaH = height / 2
+    val srcChromaL = cropL / 2
+    val srcChromaT = cropT / 2
+    val srcChromaW = cropW / 2
+    val srcChromaH = cropH / 2
+    for (dy in 0 until dstChromaH) {
+      val sy = srcChromaT + (dy * srcChromaH) / dstChromaH
+      val srcRow = ySize + sy * dstChromaW * 2
+      val dstRow = ySize + dy * dstChromaW * 2
+      for (dx in 0 until dstChromaW) {
+        val sx = srcChromaL + (dx * srcChromaW) / dstChromaW
+        val sIdx = srcRow + sx * 2
+        val dIdx = dstRow + dx * 2
+        dstOut[dIdx] = srcNv12[sIdx]
+        dstOut[dIdx + 1] = srcNv12[sIdx + 1]
+      }
+    }
+  }
+}
+
+/**
  * Maintains a memory-bounded, buffer-pooled YUV NV12 ring buffer (~1.5s pre-shutter + ~1.5s post-shutter)
- * using sensor timestamps, optional AAC audio track, and encodes clean H.264 MP4 clips for Motion Photo.
+ * using sensor timestamps, optional AAC audio track, and encodes clean 30fps CFR H.264 MP4 clips for Motion Photo.
  */
 @Singleton
 class LivePhotoEngine @Inject constructor(
@@ -77,17 +386,28 @@ class LivePhotoEngine @Inject constructor(
     val colorFormat: Int,
     val useGetInputImage: Boolean,
     val supportsHighProfile: Boolean,
+    val supportsVbrMode: Boolean,
   )
 
   companion object {
     private const val PRE_ROLL_NS = 1_500_000_000L
     private const val POST_ROLL_NS = 1_500_000_000L
-    private const val MIN_FRAME_INTERVAL_NS = 30_000_000L // ~30fps cap (33.3ms nominal)
-    private const val HIGH_RAM_BUDGET_BYTES = 64L * 1024L * 1024L
+    private const val HIGH_RAM_BUDGET_BYTES = 120L * 1024L * 1024L
     private const val LOW_RAM_BUDGET_BYTES = 28L * 1024L * 1024L
+    private const val MIN_HIGH_RAM_TOTAL_BYTES = 3_500L * 1024L * 1024L
     private const val AUDIO_SAMPLE_RATE = 44_100
     private const val AUDIO_CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO
     private const val AUDIO_ENCODING = AudioFormat.ENCODING_PCM_16BIT
+
+    fun recommendClipBitrateBps(width: Int, height: Int): Int {
+      val pixelArea = width * height
+      return when {
+        pixelArea >= 1920 * 1080 -> 18_000_000
+        pixelArea >= 1440 * 1080 -> 16_000_000
+        pixelArea >= 1280 * 720 -> 11_000_000
+        else -> 7_500_000
+      }
+    }
   }
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -95,6 +415,7 @@ class LivePhotoEngine @Inject constructor(
   private val preBuffer = ArrayDeque<BufferedYuvFrame>(48)
   private val postBuffer = mutableListOf<BufferedYuvFrame>()
   private val freeBufferPool = ArrayDeque<ByteArray>(52)
+  private val cfrSampler = CfrFrameSampler()
 
   private val audioLock = Any()
   private val preAudioChunks = ArrayDeque<AudioChunk>(64)
@@ -117,9 +438,6 @@ class LivePhotoEngine @Inject constructor(
 
   @Volatile
   private var postRollCompletion: CompletableDeferred<Unit>? = null
-
-  @Volatile
-  private var lastSampledSensorNs = 0L
 
   @Volatile
   private var lastKnownSensorNs = 0L
@@ -171,7 +489,7 @@ class LivePhotoEngine @Inject constructor(
       freeBufferPool.clear()
       poolWidth = 0
       poolHeight = 0
-      lastSampledSensorNs = 0L
+      cfrSampler.reset()
     }
     _captureState.value = if (enabled) LiveCaptureState.PRE_ROLL else LiveCaptureState.IDLE
     _isCapturingLive.value = false
@@ -182,7 +500,7 @@ class LivePhotoEngine @Inject constructor(
       while (preBuffer.isNotEmpty()) {
         returnBufferToPoolLocked(preBuffer.removeFirst().nv12Bytes)
       }
-      lastSampledSensorNs = 0L
+      cfrSampler.reset()
     }
   }
 
@@ -201,25 +519,23 @@ class LivePhotoEngine @Inject constructor(
 
   /**
    * Called on low-priority ImageAnalysis executor. Zero-allocation steady state via pooled buffers.
+   * Continues filling [preBuffer] cleanly even during [LiveCaptureState.ENCODING] or [LiveCaptureState.SAVING]
+   * so consecutive Live Photo captures always keep a full ~1.5s pre-roll.
    */
   fun offerFrame(image: ImageProxy) {
     if (!enabled) return
-    val state = _captureState.value
-    if (state == LiveCaptureState.ENCODING || state == LiveCaptureState.SAVING) return
 
     val sensorTs = image.imageInfo.timestamp.takeIf { it > 0L } ?: System.nanoTime()
     lastKnownSensorNs = sensorTs
     lastKnownWallMonoNs = System.nanoTime()
 
-    if (lastSampledSensorNs > 0L && sensorTs > lastSampledSensorNs &&
-      (sensorTs - lastSampledSensorNs) < MIN_FRAME_INTERVAL_NS
-    ) {
-      return
+    val accepted = synchronized(lock) {
+      cfrSampler.shouldAccept(sensorTs)
     }
-    lastSampledSensorNs = sensorTs
+    if (!accepted) return
 
-    val isLowRam = activityManager?.isLowRamDevice == true
-    val maxLongEdge = if (isLowRam) 1280 else 1920
+    val isConstrainedRam = isConstrainedMemoryDevice()
+    val maxLongEdge = if (isConstrainedRam) 1280 else 1920
     val crop = image.cropRect
     val alignedCrop = YuvUtils.computeAlignedCropRect(
       srcWidth = image.width,
@@ -234,7 +550,7 @@ class LivePhotoEngine @Inject constructor(
     val (dstW, dstH) = YuvUtils.computeTargetDimensions(cropW, cropH, maxLongEdge)
 
     val recycledBuf = synchronized(lock) {
-      ensurePoolGeometryLocked(dstW, dstH, isLowRam)
+      ensurePoolGeometryLocked(dstW, dstH, isConstrainedRam)
       freeBufferPool.removeFirstOrNull()
     }
 
@@ -317,7 +633,7 @@ class LivePhotoEngine @Inject constructor(
 
     val preSnapshot: List<BufferedYuvFrame>
     synchronized(lock) {
-      // Clone or detach frames into snapshot so pool refills independently later
+      // Detach frames into snapshot so preBuffer keeps refilling safely during encode/save
       preSnapshot = preBuffer.toList()
       preBuffer.clear()
       postBuffer.clear()
@@ -342,23 +658,35 @@ class LivePhotoEngine @Inject constructor(
   }
 
   /**
-   * Awaits ~1.5s post-shutter frames (in parallel with still takePicture) and encodes MP4 on Dispatchers.Default.
-   * Applies [lutData] at [lutIntensityPercent] consistently to every frame before H.264 encoding
-   * because ImageAnalysis does not pass through CameraEffect.
+   * Awaits ~1.5s post-shutter frames (in parallel with still takePicture) and encodes a 30fps CFR MP4
+   * on Dispatchers.Default. Uses [actualShutterTimestampDeferred] from the real still ImageProxy when
+   * available so the Motion Photo PresentationTimestampUs aligns accurately with the captured photo.
    */
   suspend fun awaitPostRollAndEncode(
     session: ActiveCaptureSession,
     lutData: LutData? = null,
     lutIntensityPercent: Int = 100,
+    actualShutterTimestampDeferred: CompletableDeferred<Long>? = null,
+    stabilizeClip: Boolean = false,
+    gyroSamplesProvider: (() -> List<GyroSample>)? = null,
+    sharpnessLevel: SharpnessLevel = SharpnessLevel.NATURAL,
   ): EncodedLiveClip? {
     return try {
-      // Wait up to 1.65s wall-time or until sensor-timestamp post-roll reaches 1.5s
       val timeoutJob = scope.launch {
         delay(1650L)
         session.postDone.complete(Unit)
       }
       session.postDone.await()
       timeoutJob.cancel()
+
+      val realStillTs = if (actualShutterTimestampDeferred != null) {
+        withTimeoutOrNull(140L) {
+          actualShutterTimestampDeferred.await()
+        }?.takeIf { it > 0L }
+      } else {
+        null
+      }
+      val effectiveShutterTs = realStillTs ?: session.shutterTimestampNs
 
       val postSnapshot: List<BufferedYuvFrame>
       synchronized(lock) {
@@ -381,14 +709,19 @@ class LivePhotoEngine @Inject constructor(
       val allAudio = (session.preAudio + postAudio)
         .sortedBy { it.timestampNs }
 
+      val gyroSnapshot = if (stabilizeClip) gyroSamplesProvider?.invoke().orEmpty() else emptyList()
+
       try {
         withContext(Dispatchers.Default) {
           encodeFramesToMp4(
             frames = allFrames,
-            shutterTimestampNs = session.shutterTimestampNs,
+            shutterTimestampNs = effectiveShutterTs,
             audioChunks = if (audioEnabled) allAudio else emptyList(),
             lutData = lutData,
             lutIntensityPercent = lutIntensityPercent,
+            stabilizeClip = stabilizeClip && gyroSnapshot.size >= 4,
+            gyroSamples = gyroSnapshot,
+            sharpnessLevel = sharpnessLevel,
           )
         }
       } finally {
@@ -425,17 +758,33 @@ class LivePhotoEngine @Inject constructor(
   private fun returnBufferToPoolLocked(buf: ByteArray) {
     if (poolWidth <= 0 || poolHeight <= 0) return
     val expected = poolWidth * poolHeight * 3 / 2
-    if (buf.size == expected && freeBufferPool.size < dynamicMaxFrames + 8) {
+    if (buf.size == expected && freeBufferPool.size < dynamicMaxFrames + 12) {
       freeBufferPool.addLast(buf)
     }
   }
 
-  private fun encodeFramesToMp4(
+  private data class PreparedEncodeFrame(
+    val nv12Bytes: ByteArray,
+    val ptsUs: Long,
+  )
+
+  private fun isConstrainedMemoryDevice(): Boolean {
+    val am = activityManager ?: return true
+    if (am.isLowRamDevice) return true
+    val memInfo = ActivityManager.MemoryInfo()
+    am.getMemoryInfo(memInfo)
+    return memInfo.totalMem < MIN_HIGH_RAM_TOTAL_BYTES
+  }
+
+  private suspend fun encodeFramesToMp4(
     frames: List<BufferedYuvFrame>,
     shutterTimestampNs: Long,
     audioChunks: List<AudioChunk>,
     lutData: LutData?,
     lutIntensityPercent: Int,
+    stabilizeClip: Boolean,
+    gyroSamples: List<GyroSample>,
+    sharpnessLevel: SharpnessLevel = SharpnessLevel.NATURAL,
   ): EncodedLiveClip? {
     if (frames.size < 4) return null
 
@@ -453,9 +802,15 @@ class LivePhotoEngine @Inject constructor(
       f.width == width &&
         f.height == height &&
         fRot == rotationHint &&
-        kotlin.math.abs(fRatio - targetRatio) <= 0.015f
+        abs(fRatio - targetRatio) <= 0.015f
     }
     if (validFrames.size < 4) return null
+
+    val cfrResult = CfrFrameResampler.resampleToCfr(
+      frames = validFrames.mapIndexed { idx, f -> TimedFrameRef(index = idx, timestampNs = f.timestampNs) },
+      shutterTimestampNs = shutterTimestampNs,
+    )
+    if (cfrResult.slots.size < 4) return null
 
     val outFile = File(context.cacheDir, "live_${System.currentTimeMillis()}.mp4")
     if (outFile.exists()) outFile.delete()
@@ -469,11 +824,12 @@ class LivePhotoEngine @Inject constructor(
     val hasAudioTrack = audioChunks.size >= 4
     var videoTrackIndex = -1
     var audioTrackIndex = -1
+    @Suppress("UNUSED_VARIABLE")
     var videoFormatReady = false
+    @Suppress("UNUSED_VARIABLE")
     var audioFormatReady = !hasAudioTrack
 
-    val baseTimestampNs = validFrames.first().timestampNs
-    val bitrate = if (maxOf(width, height) >= 1600) 9_000_000 else 6_500_000
+    val bitrate = recommendClipBitrateBps(width, height)
 
     return try {
       val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
@@ -481,8 +837,17 @@ class LivePhotoEngine @Inject constructor(
         setInteger(MediaFormat.KEY_HEIGHT, height)
         setInteger(MediaFormat.KEY_COLOR_FORMAT, selection.colorFormat)
         setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+        if (selection.supportsVbrMode) {
+          setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+        }
         setInteger(MediaFormat.KEY_FRAME_RATE, 30)
         setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+          setInteger(MediaFormat.KEY_PRIORITY, 0)
+        }
         if (selection.supportsHighProfile) {
           setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
           setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel41)
@@ -676,55 +1041,140 @@ class LivePhotoEngine @Inject constructor(
         return -1
       }
 
-      // Feed video frames with true sensor-derived monotonic PTS (microseconds)
-      for (frame in validFrames) {
-        if (lutData != null && lutIntensityPercent > 0) {
-          LutProcessor.applyToNv12InPlace(
-            nv12 = frame.nv12Bytes,
-            width = width,
-            height = height,
-            lut = lutData,
-            intensityPercent = lutIntensityPercent,
-          )
-        }
-        val inIdx = dequeueInputWithRetry(videoCodec)
-        if (inIdx < 0) continue
+      // Pipeline LUT + Gyro crop preparation concurrently on Dispatchers.Default with MediaCodec feeding.
+      // Never mutates pooled source frame buffers so duplicate holds & concurrent pool refills stay clean.
+      val frameByteSize = width * height * 3 / 2
+      val needsProcessing = (lutData != null && lutIntensityPercent > 0) ||
+        stabilizeClip ||
+        sharpnessLevel == SharpnessLevel.SHARP
+      if (needsProcessing) {
+        coroutineScope {
+          val preparedChannel = Channel<PreparedEncodeFrame>(capacity = 3)
+          val recycleChannel = Channel<ByteArray>(capacity = 5)
+          repeat(4) { recycleChannel.trySend(ByteArray(frameByteSize)) }
 
-        val rawPtsUs = ((frame.timestampNs - baseTimestampNs) / 1000L).coerceAtLeast(0L)
-        val ptsUs = if (rawPtsUs <= lastQueuedVideoPtsUs) lastQueuedVideoPtsUs + 1L else rawPtsUs
-        lastQueuedVideoPtsUs = ptsUs
-
-        var payloadSize = frame.nv12Bytes.size
-        val wroteViaImage = if (selection.useGetInputImage) {
-          val codecImage = runCatching { videoCodec.getInputImage(inIdx) }.getOrNull()
-          if (codecImage != null) {
-            YuvUtils.writeTightNv12ToCodecImage(frame.nv12Bytes, width, height, codecImage)
-          } else {
-            false
-          }
-        } else {
-          false
-        }
-
-        if (!wroteViaImage) {
-          val inputBuf: ByteBuffer? = videoCodec.getInputBuffer(inIdx)
-          inputBuf?.clear()
-          val bytesToWrite = if (selection.colorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) {
-            YuvUtils.convertNv12ToI420(frame.nv12Bytes, width, height, scratchI420).also {
-              scratchI420 = it
+          val producerJob = launch(Dispatchers.Default) {
+            try {
+              var prevSourceIdx = -1
+              var cachedProcessed: ByteArray? = null
+              for (slot in cfrResult.slots) {
+                val srcFrame = validFrames[slot.sourceIndex]
+                val staging = recycleChannel.receive()
+                if (slot.sourceIndex == prevSourceIdx && cachedProcessed != null) {
+                  System.arraycopy(cachedProcessed!!, 0, staging, 0, frameByteSize)
+                } else {
+                  if (stabilizeClip) {
+                    val win = LiveClipGyroStabilizer.computeStabilizationWindow(
+                      width = width,
+                      height = height,
+                      gyroSamples = gyroSamples,
+                      frameTimestampNs = srcFrame.timestampNs,
+                    )
+                    LiveClipGyroStabilizer.cropAndScaleNv12(
+                      srcNv12 = srcFrame.nv12Bytes,
+                      width = width,
+                      height = height,
+                      window = win,
+                      dstOut = staging,
+                    )
+                  } else {
+                    System.arraycopy(srcFrame.nv12Bytes, 0, staging, 0, frameByteSize)
+                  }
+                  if (lutData != null && lutIntensityPercent > 0) {
+                    LutProcessor.applyToNv12InPlace(
+                      nv12 = staging,
+                      width = width,
+                      height = height,
+                      lut = lutData,
+                      intensityPercent = lutIntensityPercent,
+                    )
+                  }
+                  if (sharpnessLevel == SharpnessLevel.SHARP) {
+                    StillImageProcessor.sharpenNv12LumaInPlace(
+                      nv12 = staging,
+                      width = width,
+                      height = height,
+                      level = sharpnessLevel,
+                    )
+                  }
+                  prevSourceIdx = slot.sourceIndex
+                  val copyCache = cachedProcessed ?: ByteArray(frameByteSize).also { cachedProcessed = it }
+                  System.arraycopy(staging, 0, copyCache, 0, frameByteSize)
+                }
+                preparedChannel.send(PreparedEncodeFrame(staging, slot.ptsUs))
+              }
+            } finally {
+              preparedChannel.close()
             }
-          } else {
-            frame.nv12Bytes
           }
-          payloadSize = min(bytesToWrite.size, inputBuf?.remaining() ?: bytesToWrite.size)
-          inputBuf?.put(bytesToWrite, 0, payloadSize)
-        }
 
-        videoCodec.queueInputBuffer(inIdx, 0, payloadSize, ptsUs, 0)
-        drainVideoStep(false)
+          for (prepared in preparedChannel) {
+            try {
+              val inIdx = dequeueInputWithRetry(videoCodec)
+              if (inIdx < 0) continue
+
+              val ptsUs = if (prepared.ptsUs <= lastQueuedVideoPtsUs) lastQueuedVideoPtsUs + 1L else prepared.ptsUs
+              lastQueuedVideoPtsUs = ptsUs
+
+              var payloadSize = prepared.nv12Bytes.size
+              val wroteViaImage = if (selection.useGetInputImage) {
+                val codecImage = runCatching { videoCodec.getInputImage(inIdx) }.getOrNull()
+                codecImage != null && YuvUtils.writeTightNv12ToCodecImage(prepared.nv12Bytes, width, height, codecImage)
+              } else false
+
+              if (!wroteViaImage) {
+                val inputBuf: ByteBuffer? = videoCodec.getInputBuffer(inIdx)
+                inputBuf?.clear()
+                val bytesToWrite = if (selection.colorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) {
+                  YuvUtils.convertNv12ToI420(prepared.nv12Bytes, width, height, scratchI420).also { scratchI420 = it }
+                } else {
+                  prepared.nv12Bytes
+                }
+                payloadSize = min(bytesToWrite.size, inputBuf?.remaining() ?: bytesToWrite.size)
+                inputBuf?.put(bytesToWrite, 0, payloadSize)
+              }
+
+              videoCodec.queueInputBuffer(inIdx, 0, payloadSize, ptsUs, 0)
+              drainVideoStep(false)
+            } finally {
+              recycleChannel.trySend(prepared.nv12Bytes)
+            }
+          }
+          producerJob.join()
+        }
+      } else {
+        for (slot in cfrResult.slots) {
+          val frame = validFrames[slot.sourceIndex]
+          val inIdx = dequeueInputWithRetry(videoCodec)
+          if (inIdx < 0) continue
+
+          val ptsUs = if (slot.ptsUs <= lastQueuedVideoPtsUs) lastQueuedVideoPtsUs + 1L else slot.ptsUs
+          lastQueuedVideoPtsUs = ptsUs
+
+          var payloadSize = frame.nv12Bytes.size
+          val wroteViaImage = if (selection.useGetInputImage) {
+            val codecImage = runCatching { videoCodec.getInputImage(inIdx) }.getOrNull()
+            codecImage != null && YuvUtils.writeTightNv12ToCodecImage(frame.nv12Bytes, width, height, codecImage)
+          } else false
+
+          if (!wroteViaImage) {
+            val inputBuf: ByteBuffer? = videoCodec.getInputBuffer(inIdx)
+            inputBuf?.clear()
+            val bytesToWrite = if (selection.colorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) {
+              YuvUtils.convertNv12ToI420(frame.nv12Bytes, width, height, scratchI420).also { scratchI420 = it }
+            } else {
+              frame.nv12Bytes
+            }
+            payloadSize = min(bytesToWrite.size, inputBuf?.remaining() ?: bytesToWrite.size)
+            inputBuf?.put(bytesToWrite, 0, payloadSize)
+          }
+
+          videoCodec.queueInputBuffer(inIdx, 0, payloadSize, ptsUs, 0)
+          drainVideoStep(false)
+        }
       }
 
-      // Feed audio chunks if enabled & available
+      // Feed audio chunks aligned to first video frame timestamp when available
       if (hasAudioTrack && audioCodec != null) {
         val audioBaseNs = audioChunks.first().timestampNs
         var lastAudioPtsUs = -1L
@@ -760,14 +1210,13 @@ class LivePhotoEngine @Inject constructor(
           vEosIdx,
           0,
           0,
-          (lastQueuedVideoPtsUs + 33_333L).coerceAtLeast(0L),
+          (lastQueuedVideoPtsUs + CfrFrameResampler.DEFAULT_FRAME_DURATION_US).coerceAtLeast(0L),
           MediaCodec.BUFFER_FLAG_END_OF_STREAM,
         )
       }
 
       drainVideoStep(waitForEos = true)
       if (hasAudioTrack) drainAudioStep(waitForEos = true)
-      // If audio track produced 0 samples while video samples exist, still flush video cleanly without empty audio track
       flushBufferedSamplesIfReady(forceDropEmptyAudio = true)
 
       val allTracksWritten = muxerStarted &&
@@ -776,18 +1225,19 @@ class LivePhotoEngine @Inject constructor(
 
       if (allTracksWritten) {
         muxer.stop()
+        muxerStarted = true
         muxerStopped = true
       }
 
       val durationMs = ((lastQueuedVideoPtsUs.coerceAtLeast(0L)) / 1000L)
-      val presentationTimestampUs = ((shutterTimestampNs - baseTimestampNs) / 1000L)
+      val presentationTimestampUs = cfrResult.presentationTimestampUs
         .coerceIn(0L, lastQueuedVideoPtsUs.coerceAtLeast(1L))
 
       if (muxerStopped && outFile.exists() && outFile.length() > 1024L) {
         EncodedLiveClip(
           mp4File = outFile,
           presentationTimestampUs = presentationTimestampUs,
-          frameCount = validFrames.size,
+          frameCount = cfrResult.slots.size,
           durationMs = durationMs,
         )
       } else {
@@ -802,12 +1252,7 @@ class LivePhotoEngine @Inject constructor(
       runCatching { videoCodec?.release() }
       runCatching { audioCodec?.stop() }
       runCatching { audioCodec?.release() }
-      // Never call muxer.stop() if no samples were written (avoids E/MPEG4Writer: Stop() called but track is not started or stopped)
-      if (muxerStarted) {
-        runCatching { muxer?.release() }
-      } else {
-        runCatching { muxer?.release() }
-      }
+      runCatching { muxer?.release() }
     }
   }
 
@@ -832,6 +1277,11 @@ class LivePhotoEngine @Inject constructor(
       val supportsHigh = caps.profileLevels.any {
         it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
       }
+      val supportsVbr = runCatching {
+        caps.encoderCapabilities?.isBitrateModeSupported(
+          MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+        ) == true
+      }.getOrDefault(false)
       val isSoftware = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         info.isSoftwareOnly
       } else {
@@ -843,6 +1293,7 @@ class LivePhotoEngine @Inject constructor(
         colorFormat = chosenFormat,
         useGetInputImage = hasFlexible,
         supportsHighProfile = supportsHigh,
+        supportsVbrMode = supportsVbr,
       ))
     }
     return candidates.sortedBy { it.first }.firstOrNull()?.second

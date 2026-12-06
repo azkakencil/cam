@@ -259,4 +259,58 @@ class LutPipelineTest {
     assertEquals(0.5f, sampledHald[1], 0.02f)
     assertEquals(0.5f, sampledHald[2], 0.02f)
   }
+
+  @Test
+  fun photoQualityConfig_adaptiveIspSpec_andVerificationMatchHalModes() {
+    val caps = com.example.camera.CameraHardwareCapabilities(
+      supportsOis = true,
+      supportsNoiseReductionHq = true,
+      supportsEdgeHq = true,
+      supportsAberrationHq = true,
+      supportsShadingHq = true,
+      supportsHotPixelHq = true,
+      supportsDistortionCorrection = true,
+    )
+    // Bright daylight ISO 100 -> FAST NR to preserve fine micro-texture + HQ edge sharpening
+    val brightSpec = com.example.camera.PhotoQualityConfig.resolveAdaptiveIspSpec(
+      capabilities = caps,
+      isUltraWideZoom = false,
+      isoHint = 100,
+      isLowLight = false,
+    )
+    assertEquals(android.hardware.camera2.CameraMetadata.NOISE_REDUCTION_MODE_FAST, brightSpec.noiseReductionMode)
+    assertEquals(android.hardware.camera2.CameraMetadata.EDGE_MODE_HIGH_QUALITY, brightSpec.edgeMode)
+
+    // Low-light / high ISO 1200 -> HIGH_QUALITY NR
+    val darkSpec = com.example.camera.PhotoQualityConfig.resolveAdaptiveIspSpec(
+      capabilities = caps,
+      isUltraWideZoom = false,
+      isoHint = 1200,
+      isLowLight = true,
+    )
+    assertEquals(android.hardware.camera2.CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY, darkSpec.noiseReductionMode)
+
+    val matched = com.example.camera.PhotoQualityConfig.verifyIspModes(
+      requested = brightSpec,
+      observedEdge = android.hardware.camera2.CameraMetadata.EDGE_MODE_HIGH_QUALITY,
+      observedNr = android.hardware.camera2.CameraMetadata.NOISE_REDUCTION_MODE_FAST,
+      observedOis = android.hardware.camera2.CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON,
+      activeIso = 100,
+      activeExposureNs = 4_000_000L,
+    )
+    assertTrue(matched.allMatched)
+    assertTrue(matched.summaryText.contains("ISO 100"))
+    assertTrue(matched.summaryText.contains("[OK]"))
+
+    val overridden = com.example.camera.PhotoQualityConfig.verifyIspModes(
+      requested = brightSpec,
+      observedEdge = android.hardware.camera2.CameraMetadata.EDGE_MODE_OFF,
+      observedNr = android.hardware.camera2.CameraMetadata.NOISE_REDUCTION_MODE_FAST,
+      observedOis = android.hardware.camera2.CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON,
+      activeIso = 100,
+      activeExposureNs = 4_000_000L,
+    )
+    assertTrue(!overridden.allMatched)
+    assertTrue(overridden.summaryText.contains("[OVR]"))
+  }
 }

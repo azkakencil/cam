@@ -113,6 +113,12 @@ class MotionWindowEvaluator(
   }
 }
 
+data class GyroSample(
+  val timestampNs: Long,
+  val gx: Float,
+  val gy: Float,
+)
+
 /**
  * Sensor giroskop lifecycle-aware untuk stabilisasi video otomatis dan fitur "Tahan Stabil" saat memotret.
  */
@@ -124,6 +130,8 @@ class MotionAnalyzer @Inject constructor(
   private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
   private val gyroscope: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
   private val evaluator = MotionWindowEvaluator()
+  private val historyLock = Any()
+  private val gyroHistory = ArrayDeque<GyroSample>(256)
 
   val hasGyroscope: Boolean = gyroscope != null
 
@@ -142,6 +150,7 @@ class MotionAnalyzer @Inject constructor(
   fun start() {
     if (isRegistered || gyroscope == null) return
     evaluator.reset()
+    synchronized(historyLock) { gyroHistory.clear() }
     isRegistered = sensorManager.registerListener(this, gyroscope, SensorManager.SENSOR_DELAY_GAME)
   }
 
@@ -152,9 +161,18 @@ class MotionAnalyzer @Inject constructor(
     latestGyroX = 0f
     latestGyroY = 0f
     evaluator.reset()
+    synchronized(historyLock) { gyroHistory.clear() }
   }
 
   fun currentGyroRates(): Pair<Float, Float> = latestGyroX to latestGyroY
+
+  fun snapshotGyroHistory(minTimestampNs: Long = 0L): List<GyroSample> = synchronized(historyLock) {
+    if (minTimestampNs <= 0L) {
+      gyroHistory.toList()
+    } else {
+      gyroHistory.filter { it.timestampNs >= minTimestampNs }
+    }
+  }
 
   /**
    * Menunggu sebentar (maks 150–250ms) sampai guncangan tangan mereda sebelum shutter memotret.
@@ -184,7 +202,14 @@ class MotionAnalyzer @Inject constructor(
     val gz = event.values[2]
     latestGyroX = gx
     latestGyroY = gy
-    _stats.value = evaluator.onGyroSample(gx, gy, gz, event.timestamp)
+    val ts = event.timestamp
+    synchronized(historyLock) {
+      gyroHistory.addLast(GyroSample(timestampNs = ts, gx = gx, gy = gy))
+      while (gyroHistory.size > 240) {
+        gyroHistory.removeFirst()
+      }
+    }
+    _stats.value = evaluator.onGyroSample(gx, gy, gz, ts)
   }
 
   override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit

@@ -1,11 +1,15 @@
 package com.example
 
+import com.example.media.CfrFrameResampler
+import com.example.media.CfrFrameSampler
 import com.example.media.MotionPhotoXmp
+import com.example.media.TimedFrameRef
 import com.example.media.TimestampedFrameMeta
 import com.example.media.YuvTargetLayout
 import com.example.media.YuvUtils
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -249,7 +253,7 @@ class LivePhotoPipelineTest {
       Triple(4000, 3000, 1280), // 4:3 -> 1280x960
       Triple(3840, 2160, 1280), // 16:9 -> 1280x720
       Triple(3000, 3000, 1280), // 1:1 -> 1280x1280
-      Triple(1440, 1080, 1280), // 4:3 -> 1280x960
+      Triple(1440, 1080, 1440), // 4:3 -> 1440x1080
       Triple(1920, 1080, 1920), // 16:9 -> 1920x1080
       Triple(1080, 1920, 1280), // 9:16 -> 720x1280
     )
@@ -265,6 +269,14 @@ class LivePhotoPipelineTest {
         kotlin.math.abs(srcRatio - dstRatio) < 0.005,
       )
     }
+  }
+
+  @Test
+  fun livePhotoClipBitrate_scalesUpForFhdAnd4x3HighRes() {
+    assertEquals(18_000_000, com.example.media.LivePhotoEngine.recommendClipBitrateBps(1920, 1080))
+    assertEquals(16_000_000, com.example.media.LivePhotoEngine.recommendClipBitrateBps(1440, 1080))
+    assertEquals(11_000_000, com.example.media.LivePhotoEngine.recommendClipBitrateBps(1280, 720))
+    assertEquals(7_500_000, com.example.media.LivePhotoEngine.recommendClipBitrateBps(960, 720))
   }
 
   @Test
@@ -315,6 +327,92 @@ class LivePhotoPipelineTest {
     // Row 0 cols 2..5 => 2, 3, 4, 5; Row 1 cols 2..5 => 12, 13, 14, 15
     assertArrayEquals(byteArrayOf(2, 3, 4, 5), nv12Cropped.copyOfRange(0, 4))
     assertArrayEquals(byteArrayOf(12, 13, 14, 15), nv12Cropped.copyOfRange(4, 8))
+  }
+
+  @Test
+  fun cfrFrameSampler_downsamplesSixtyFpsAndAcceptsJitteryThirtyFpsWithoutDrift() {
+    // 60fps feed (~16.67ms) should downsample cleanly to ~30fps without starving or clustering
+    val sampler60 = CfrFrameSampler()
+    var accepted60 = 0
+    for (i in 0 until 60) {
+      val ts = 1_000_000_000L + i * 16_666_667L
+      if (sampler60.shouldAccept(ts)) accepted60++
+    }
+    assertTrue("Expected ~30 accepted frames from 60fps 1s stream, got $accepted60", accepted60 in 28..32)
+
+    // Jittery 30fps feed (+/- 3.5ms jitter around 33.33ms nominal) must not drop legitimate frames
+    val samplerJitter = CfrFrameSampler()
+    val jittersNs = longArrayOf(0L, -3_500_000L, 3_500_000L, -2_000_000L, 2_800_000L, -3_000_000L)
+    var acceptedJitter = 0
+    for (i in 0 until 30) {
+      val nominalTs = 5_000_000_000L + i * 33_333_333L
+      val ts = nominalTs + jittersNs[i % jittersNs.size]
+      if (samplerJitter.shouldAccept(ts)) acceptedJitter++
+    }
+    assertEquals(30, acceptedJitter)
+  }
+
+  @Test
+  fun cfrFrameSampler_reanchorsGracefullyAfterLongStreamGap() {
+    val sampler = CfrFrameSampler()
+    assertTrue(sampler.shouldAccept(1_000_000_000L))
+    assertFalse(sampler.shouldAccept(1_010_000_000L)) // too early for 33.3ms slot
+    // Gap > 2 intervals resets nextTargetNs anchor smoothly
+    assertTrue(sampler.shouldAccept(1_250_000_000L))
+    assertFalse(sampler.shouldAccept(1_265_000_000L))
+    assertTrue(sampler.shouldAccept(1_283_400_000L))
+  }
+
+  @Test
+  fun cfrFrameResampler_enforcesMonotonicSlotsMaxDuplicateHoldsAndAccurateShutterPts() {
+    // 10 frames spanning ~400ms with a single missing frame around index 3 (gap = 66.7ms)
+    // and a large gap between index 6 and 7 (~220ms)
+    val frames = listOf(
+      TimedFrameRef(0, 1_000_000_000L),
+      TimedFrameRef(1, 1_033_333_000L),
+      TimedFrameRef(2, 1_066_666_000L),
+      // missing 1.100s frame -> bridged with <= 2 holds
+      TimedFrameRef(3, 1_133_333_000L),
+      TimedFrameRef(4, 1_166_666_000L),
+      TimedFrameRef(5, 1_200_000_000L),
+      TimedFrameRef(6, 1_233_333_000L),
+      // huge gap > 200ms -> resampler must jump without endless frozen holds
+      TimedFrameRef(7, 1_450_000_000L),
+      TimedFrameRef(8, 1_483_333_000L),
+    )
+    val realShutterNs = 1_168_000_000L // ~1.3ms after frame 4
+
+    val result = CfrFrameResampler.resampleToCfr(
+      frames = frames,
+      shutterTimestampNs = realShutterNs,
+    )
+    assertTrue(result.slots.size >= 8)
+
+    // Strictly monotonic 33,333 us PTS spacing
+    for (i in 1 until result.slots.size) {
+      assertEquals(
+        CfrFrameResampler.DEFAULT_FRAME_DURATION_US,
+        result.slots[i].ptsUs - result.slots[i - 1].ptsUs,
+      )
+    }
+
+    // Never emit more than 2 consecutive duplicate holds
+    var consecutiveDups = 0
+    for (slot in result.slots) {
+      if (slot.isDuplicate) {
+        consecutiveDups++
+        assertTrue("Duplicate streak exceeded max 2: $consecutiveDups", consecutiveDups <= 2)
+      } else {
+        consecutiveDups = 0
+      }
+    }
+
+    // Shutter PTS must align closely to frame 4's slot (within +/- 1 frame interval)
+    val frame4SlotPts = result.slots.first { it.sourceIndex == 4 }.ptsUs
+    assertTrue(
+      "Shutter PTS ${result.presentationTimestampUs} diverged from frame4 slot $frame4SlotPts",
+      kotlin.math.abs(result.presentationTimestampUs - frame4SlotPts) <= CfrFrameResampler.DEFAULT_FRAME_DURATION_US,
+    )
   }
 
   private fun buildSyntheticJpeg(scanPayloadSize: Int): ByteArray {

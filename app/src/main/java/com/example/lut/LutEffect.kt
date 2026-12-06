@@ -2,10 +2,15 @@ package com.example.lut
 
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
+import android.graphics.ColorSpace
+import android.graphics.HardwareRenderer
+import android.graphics.PixelFormat
 import android.graphics.RenderEffect
+import android.graphics.RenderNode
 import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.graphics.SurfaceTexture
+import android.media.ImageReader
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
@@ -693,5 +698,78 @@ object LutAgslPreviewEffect {
     shader.setFloatUniform("gridSize", lutData.gridSize.toFloat())
     shader.setFloatUniform("intensity", (intensityPercent.coerceIn(0, 100)) / 100f)
     return RenderEffect.createRuntimeShaderEffect(shader, "content")
+  }
+
+  /**
+   * GPU-accelerated full-resolution still bitmap LUT grading via API 33+ HardwareRenderer + AGSL.
+   * Returns null if image dimensions exceed typical GPU texture limits (> 4096px) or hardware render fails,
+   * so caller safely falls back to parallel CPU trilinear LUT processing.
+   */
+  @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+  fun applyToBitmapHardware(
+    source: Bitmap,
+    lutData: LutData,
+    intensityPercent: Int,
+  ): Bitmap? {
+    if (intensityPercent <= 0) return source
+    val w = source.width
+    val h = source.height
+    if (w < 8 || h < 8 || maxOf(w, h) > 4096) return null
+
+    var stripBmp: Bitmap? = null
+    var imageReader: ImageReader? = null
+    var renderer: HardwareRenderer? = null
+    return runCatching {
+      stripBmp = buildStripBitmap(lutData)
+      val effect = createRenderEffect(lutData, stripBmp!!, intensityPercent)
+      imageReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+      renderer = HardwareRenderer().apply {
+        setSurface(imageReader!!.surface)
+      }
+      val node = RenderNode("SoftCamStillLut").apply {
+        setPosition(0, 0, w, h)
+        setRenderEffect(effect)
+        val canvas = beginRecording()
+        canvas.drawBitmap(source, 0f, 0f, null)
+        endRecording()
+      }
+      renderer!!.setContentRoot(node)
+      val syncResult = renderer!!.createRenderRequest()
+        .setWaitForPresent(true)
+        .syncAndDraw()
+      if (syncResult != HardwareRenderer.SYNC_OK && syncResult != HardwareRenderer.SYNC_REDRAW_REQUESTED) {
+        return@runCatching null
+      }
+      val image = imageReader!!.acquireLatestImage() ?: return@runCatching null
+      try {
+        val plane = image.planes.firstOrNull() ?: return@runCatching null
+        val rowStride = plane.rowStride
+        val pixelStride = plane.pixelStride
+        val rowPadding = rowStride - pixelStride * w
+        val cs = source.colorSpace ?: ColorSpace.get(ColorSpace.Named.SRGB)
+        val target = Bitmap.createBitmap(
+          w + rowPadding / pixelStride,
+          h,
+          Bitmap.Config.ARGB_8888,
+          source.hasAlpha(),
+          cs,
+        )
+        plane.buffer.rewind()
+        target.copyPixelsFromBuffer(plane.buffer)
+        if (target.width != w || target.height != h) {
+          val cropped = Bitmap.createBitmap(target, 0, 0, w, h)
+          target.recycle()
+          cropped
+        } else {
+          target
+        }
+      } finally {
+        image.close()
+      }
+    }.also {
+      runCatching { renderer?.destroy() }
+      runCatching { imageReader?.close() }
+      stripBmp?.let { if (!it.isRecycled) it.recycle() }
+    }.getOrNull()
   }
 }

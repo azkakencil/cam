@@ -68,6 +68,10 @@ fun SmoothPreferencesSheet(
   onToggleAutoNightMode: (Boolean) -> Unit,
   onToggleSmartHoldStill: (Boolean) -> Unit,
   onToggleMaxResolution: (Boolean) -> Unit,
+  onSelectSharpnessLevel: (SharpnessLevel) -> Unit = {},
+  onToggleHeic10Bit: (Boolean) -> Unit = {},
+  onToggleFocusPeaking: (Boolean) -> Unit = {},
+  onToggleShowIspDebug: (Boolean) -> Unit = {},
   onSelectVideoResolution: (VideoResolutionOption) -> Unit,
   onSelectVideoPriority: (VideoPriority) -> Unit,
   onToggleSaveSpaceHevc: (Boolean) -> Unit,
@@ -76,6 +80,7 @@ fun SmoothPreferencesSheet(
   onToggleLiveAudio: (Boolean) -> Unit,
   onToggleSeparateLiveVideo: (Boolean) -> Unit,
   onToggleHoldStillHint: (Boolean) -> Unit,
+  onToggleLiveClipStabilization: (Boolean) -> Unit = {},
   onDismiss: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -248,9 +253,48 @@ fun SmoothPreferencesSheet(
       )
       SmoothToggleRow(
         title = "Resolusi Maksimum",
-        subtitle = "Utamakan resolusi sensor penuh di atas kecepatan bidik",
+        subtitle = "Utamakan resolusi sensor penuh di atas kecepatan bidik (ukuran file lebih besar)",
         checked = settings.maxResolutionEnabled,
         onCheckedChange = onToggleMaxResolution,
+      )
+
+      // Detail & Ketajaman
+      SectionLabel(stringResource(R.string.detail_sharpness_section))
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        SharpnessLevel.entries.forEach { level ->
+          GlassChip(
+            label = level.label,
+            selected = settings.sharpnessLevel == level,
+            onClick = { onSelectSharpnessLevel(level) },
+            testTag = "sharpness_${level.name}",
+          )
+        }
+      }
+      Text(
+        text = stringResource(R.string.sharpness_note),
+        color = TextSecondary,
+        fontSize = 11.5.sp,
+      )
+      SmoothToggleRow(
+        title = stringResource(R.string.heic_10bit_title),
+        subtitle = stringResource(R.string.heic_10bit_subtitle),
+        checked = settings.heic10BitEnabled,
+        onCheckedChange = onToggleHeic10Bit,
+      )
+      SmoothToggleRow(
+        title = stringResource(R.string.focus_peaking_title),
+        subtitle = stringResource(R.string.focus_peaking_subtitle),
+        checked = settings.focusPeakingEnabled,
+        onCheckedChange = onToggleFocusPeaking,
+      )
+      SmoothToggleRow(
+        title = stringResource(R.string.isp_debug_title),
+        subtitle = stringResource(R.string.isp_debug_subtitle),
+        checked = settings.showIspDebugBadge,
+        onCheckedChange = onToggleShowIspDebug,
       )
 
       // Stabilisasi Otomatis + Video Kualitas Tinggi
@@ -282,7 +326,7 @@ fun SmoothPreferencesSheet(
         verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         VideoResolutionOption.entries.forEach { resOpt ->
-          val supported = resOpt == VideoResolutionOption.FHD_1080P || capabilities.supports4k30
+          val supported = resOpt != VideoResolutionOption.UHD_4K || capabilities.supports4k30
           GlassChip(
             label = if (supported) resOpt.label else "${resOpt.label} (N/A)",
             selected = settings.videoResolution == resOpt,
@@ -315,7 +359,7 @@ fun SmoothPreferencesSheet(
       if (!capabilities.supportsEis && !capabilities.supportsOis) {
         SmoothToggleRow(
           title = "Stabilisasi Software (Gyro)",
-          subtitle = "Crop ~10% dengan kompensasi giroskop bila EIS/OIS absen",
+          subtitle = "Crop dinamis <= 7,5% dengan kompensasi giroskop bila EIS/OIS absen",
           checked = settings.softwareStabEnabled,
           onCheckedChange = onToggleSoftwareStab,
         )
@@ -432,6 +476,12 @@ fun SmoothPreferencesSheet(
         subtitle = "Tampilkan pengingat 1.5 detik pasca-shutter saat merekam klip Live",
         checked = settings.liveHoldStillHintEnabled,
         onCheckedChange = onToggleHoldStillHint,
+      )
+      SmoothToggleRow(
+        title = stringResource(R.string.live_clip_stab_title),
+        subtitle = stringResource(R.string.live_clip_stab_subtitle),
+        checked = settings.liveClipStabilizationEnabled,
+        onCheckedChange = onToggleLiveClipStabilization,
       )
 
       Spacer(modifier = Modifier.height(6.dp))

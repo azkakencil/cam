@@ -1,11 +1,13 @@
 package com.example
 
 import com.example.media.ExifInfoMapper
+import com.example.media.gallery.GalleryBackNavigator
 import com.example.media.gallery.GalleryDateFormatter
 import com.example.media.gallery.LiveEffectMode
 import com.example.media.gallery.MediaGroupingHelper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Calendar
 
@@ -78,5 +80,75 @@ class GalleryLogicTest {
     assertEquals("Google Pixel 9", ExifInfoMapper.buildCameraLabel("Google", "Pixel 9"))
     assertEquals("Google Pixel 9", ExifInfoMapper.buildCameraLabel("Google", "Google Pixel 9"))
     assertNull(ExifInfoMapper.buildCameraLabel("", null))
+  }
+
+  @Test
+  fun galleryBackNavigator_prioritizesInfoDeleteViewerSelectionBeforeCameraExit() {
+    assertEquals(
+      GalleryBackNavigator.BackAction.CLOSE_INFO_SHEET,
+      GalleryBackNavigator.resolveBackAction(hasInfoSheet = true, hasDeleteDialog = true, viewerOpen = true, selectionMode = true),
+    )
+    assertEquals(
+      GalleryBackNavigator.BackAction.DISMISS_DELETE_DIALOG,
+      GalleryBackNavigator.resolveBackAction(hasInfoSheet = false, hasDeleteDialog = true, viewerOpen = true, selectionMode = true),
+    )
+    assertEquals(
+      GalleryBackNavigator.BackAction.CLOSE_VIEWER,
+      GalleryBackNavigator.resolveBackAction(hasInfoSheet = false, hasDeleteDialog = false, viewerOpen = true, selectionMode = true),
+    )
+    assertEquals(
+      GalleryBackNavigator.BackAction.EXIT_SELECTION_MODE,
+      GalleryBackNavigator.resolveBackAction(hasInfoSheet = false, hasDeleteDialog = false, viewerOpen = false, selectionMode = true),
+    )
+    assertEquals(
+      GalleryBackNavigator.BackAction.CLOSE_GALLERY_TO_CAMERA,
+      GalleryBackNavigator.resolveBackAction(hasInfoSheet = false, hasDeleteDialog = false, viewerOpen = false, selectionMode = false),
+    )
+  }
+
+  @Test
+  fun galleryBackNavigator_dismissTimeoutMatchesBoundedFallbackWindow() {
+    assertTrue(GalleryBackNavigator.DEFAULT_DISMISS_TIMEOUT_MS in 250L..600L)
+  }
+
+  @Test
+  fun galleryThumbMath_cacheKeysVaryByTargetPx_andPreserveAspectRatioWithoutUpscaling() {
+    val kSmall = com.example.media.gallery.GalleryThumbMath.computeCacheKey("content://media/1", false, 320)
+    val kLarge = com.example.media.gallery.GalleryThumbMath.computeCacheKey("content://media/1", false, 1080)
+    assertTrue(kSmall != kLarge)
+
+    // 4000x3000 (4:3) into 420x420 grid with 1.15x oversample (~483px short edge -> 644x483)
+    val (w, h) = com.example.media.gallery.GalleryThumbMath.computeAspectPreservingTargetSize(4000, 3000, 420, 420)
+    assertEquals(483, h)
+    assertEquals(644, w)
+
+    // Never upscale smaller source (300x200 into 640x640 stays 300x200)
+    val (noUpW, noUpH) = com.example.media.gallery.GalleryThumbMath.computeAspectPreservingTargetSize(300, 200, 640, 640)
+    assertEquals(300, noUpW)
+    assertEquals(200, noUpH)
+  }
+
+  @Test
+  fun galleryViewerTileMath_sampleSizeAndExifSensorRectMappingAreAccurate() {
+    assertEquals(1, com.example.media.gallery.GalleryViewerTileMath.computeRegionSampleSize(1200, 900, 1920))
+    assertEquals(2, com.example.media.gallery.GalleryViewerTileMath.computeRegionSampleSize(3200, 2400, 1920))
+
+    // Normal orientation: top-left quadrant of 4000x3000 -> [0, 0, 1000, 750]
+    val normalRect = com.example.media.gallery.GalleryViewerTileMath.mapNormalizedViewportToSensorRect(
+      0f, 0f, 0.25f, 0.25f, 4000, 3000, android.media.ExifInterface.ORIENTATION_NORMAL,
+    )
+    assertEquals(0, normalRect[0])
+    assertEquals(0, normalRect[1])
+    assertEquals(1000, normalRect[2])
+    assertEquals(750, normalRect[3])
+
+    // 90 deg CW: displayed top-left [0..0.25, 0..0.25] maps to sensor [0..0.25, 0.75..1.0]
+    val rot90Rect = com.example.media.gallery.GalleryViewerTileMath.mapNormalizedViewportToSensorRect(
+      0f, 0f, 0.25f, 0.25f, 4000, 3000, android.media.ExifInterface.ORIENTATION_ROTATE_90,
+    )
+    assertEquals(0, rot90Rect[0])
+    assertEquals(2250, rot90Rect[1])
+    assertEquals(1000, rot90Rect[2])
+    assertEquals(3000, rot90Rect[3])
   }
 }

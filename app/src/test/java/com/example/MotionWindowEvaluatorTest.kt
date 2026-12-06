@@ -1,7 +1,9 @@
 package com.example
 
+import com.example.camera.GyroSample
 import com.example.camera.MotionLevel
 import com.example.camera.MotionWindowEvaluator
+import com.example.media.LiveClipGyroStabilizer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -52,5 +54,47 @@ class MotionWindowEvaluatorTest {
       MotionLevel.MODERATE,
       MotionWindowEvaluator.classifyWithHysteresis(0.11f, MotionLevel.MODERATE),
     )
+  }
+
+  @Test
+  fun liveClipGyroStabilizer_stationaryStreamLeavesFullFrameWithZeroTrim() {
+    val samples = (0..10).map { idx ->
+      GyroSample(timestampNs = idx * 25_000_000L, gx = 0.01f, gy = -0.01f)
+    }
+    val win = LiveClipGyroStabilizer.computeStabilizationWindow(
+      width = 1280,
+      height = 960,
+      gyroSamples = samples,
+      frameTimestampNs = 250_000_000L,
+    )
+    assertFalse(win.active)
+    assertEquals(0, win.cropLeft)
+    assertEquals(0, win.cropTop)
+    assertEquals(1280, win.cropWidth)
+    assertEquals(960, win.cropHeight)
+  }
+
+  @Test
+  fun liveClipGyroStabilizer_activeHandShakeLimitsCropTrimWithinSevenPercentAndEvenBounds() {
+    val samples = (0..14).map { idx ->
+      val burst = if (idx in 8..13) 0.48f else 0.05f
+      GyroSample(timestampNs = idx * 25_000_000L, gx = burst, gy = -burst * 0.6f)
+    }
+    val win = LiveClipGyroStabilizer.computeStabilizationWindow(
+      width = 1280,
+      height = 960,
+      gyroSamples = samples,
+      frameTimestampNs = 350_000_000L,
+    )
+    assertTrue(win.active)
+    assertEquals(0, win.cropLeft % 2)
+    assertEquals(0, win.cropTop % 2)
+    assertEquals(0, win.cropWidth % 2)
+    assertEquals(0, win.cropHeight % 2)
+    assertTrue(win.cropLeft + win.cropWidth <= 1280)
+    assertTrue(win.cropTop + win.cropHeight <= 960)
+    // Trim <= 7% total margin on width and height
+    assertTrue("Crop width trim exceeded 7%: ${win.cropWidth}", win.cropWidth >= (1280 * 0.92f).toInt())
+    assertTrue("Crop height trim exceeded 7%: ${win.cropHeight}", win.cropHeight >= (960 * 0.92f).toInt())
   }
 }

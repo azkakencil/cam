@@ -49,6 +49,7 @@ class GalleryViewModel @Inject constructor(
 
   // In-memory LRU caches for Motion Photo effects so swiping remains snappy without leaking RAM
   private val preparedLiveAssets = LinkedHashMap<String, LiveMediaPreparedAssets>(16, 0.75f, true)
+  private val bounceVideoCache = LinkedHashMap<String, File>(6, 0.75f, true)
   private val bounceFrameCache = LinkedHashMap<String, List<Bitmap>>(6, 0.75f, true)
   private val longExposureCache = LinkedHashMap<String, Bitmap>(6, 0.75f, true)
 
@@ -321,6 +322,22 @@ class GalleryViewModel @Inject constructor(
     }
   }
 
+  suspend fun loadBounceVideo(item: SoftCamMediaItem): File? {
+    val key = item.uri.toString()
+    bounceVideoCache[key]?.let { cached ->
+      if (cached.exists() && cached.length() > 1024L) return cached
+    }
+    val assets = prepareLiveAssets(item)
+    val mp4 = assets.mp4File ?: return null
+    val bounceMp4 = mediaRepository.buildBounceMp4(mp4) ?: return null
+    while (bounceVideoCache.size >= 6) {
+      val oldestKey = bounceVideoCache.keys.firstOrNull() ?: break
+      bounceVideoCache.remove(oldestKey)
+    }
+    bounceVideoCache[key] = bounceMp4
+    return bounceMp4
+  }
+
   suspend fun loadBounceFrames(item: SoftCamMediaItem): List<Bitmap> {
     val key = item.uri.toString()
     bounceFrameCache[key]?.let { cached ->
@@ -328,7 +345,7 @@ class GalleryViewModel @Inject constructor(
     }
     val assets = prepareLiveAssets(item)
     val mp4 = assets.mp4File ?: return emptyList()
-    val frames = mediaRepository.extractBounceFrames(mp4, targetFrames = 24)
+    val frames = mediaRepository.extractBounceFrames(mp4, targetFrames = 72)
     if (frames.isNotEmpty()) {
       while (bounceFrameCache.size >= 4) {
         val oldestKey = bounceFrameCache.keys.firstOrNull() ?: break
@@ -356,6 +373,7 @@ class GalleryViewModel @Inject constructor(
   }
 
   fun clearCaches() {
+    bounceVideoCache.clear()
     bounceFrameCache.values.flatten().forEach { if (!it.isRecycled) it.recycle() }
     bounceFrameCache.clear()
     longExposureCache.values.forEach { if (!it.isRecycled) it.recycle() }

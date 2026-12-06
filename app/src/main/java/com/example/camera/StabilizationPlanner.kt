@@ -183,7 +183,8 @@ object StabilizationPlanner {
       val uhdCapable = input.supports4k30 ||
         input.supports4k60 ||
         (input.availableVideoQualities.isNotEmpty() && Quality.UHD in input.availableVideoQualities)
-      val wants4k60 = input.requestedResolution == VideoResolutionOption.UHD_4K &&
+      val wants4k60 = (input.requestedResolution == VideoResolutionOption.UHD_4K ||
+        input.requestedResolution == VideoResolutionOption.AUTO) &&
         input.requestedFps >= 60 &&
         uhdCapable
 
@@ -287,7 +288,7 @@ object StabilizationPlanner {
         resolvedFps = fps,
         targetVideoBitrateBps = recommendVideoBitrate(res, fps, input.useHevc),
         pillLabel = "Stabil (SW)",
-        statusReason = "Kompensasi giroskop software (crop ~10%)",
+        statusReason = "Kompensasi giroskop software (crop <= 7.5%)",
       )
     }
 
@@ -311,10 +312,10 @@ object StabilizationPlanner {
     supports4k30: Boolean,
   ): VideoResolutionOption {
     val uhdAvailable = supports4k30 || (available.isNotEmpty() && Quality.UHD in available)
-    return if (requested == VideoResolutionOption.UHD_4K && uhdAvailable) {
-      VideoResolutionOption.UHD_4K
-    } else {
-      VideoResolutionOption.FHD_1080P
+    return when {
+      requested == VideoResolutionOption.UHD_4K && uhdAvailable -> VideoResolutionOption.UHD_4K
+      requested == VideoResolutionOption.AUTO && uhdAvailable -> VideoResolutionOption.UHD_4K
+      else -> VideoResolutionOption.FHD_1080P
     }
   }
 
@@ -332,10 +333,10 @@ object StabilizationPlanner {
       else -> 30
     }
     val uhdAvailable = supports4k30 || (availableQualities.isNotEmpty() && Quality.UHD in availableQualities)
-    val resolvedRes = if (requestedRes == VideoResolutionOption.UHD_4K && uhdAvailable) {
-      VideoResolutionOption.UHD_4K
-    } else {
-      VideoResolutionOption.FHD_1080P
+    val resolvedRes = when {
+      requestedRes == VideoResolutionOption.UHD_4K && uhdAvailable -> VideoResolutionOption.UHD_4K
+      requestedRes == VideoResolutionOption.AUTO && uhdAvailable -> VideoResolutionOption.UHD_4K
+      else -> VideoResolutionOption.FHD_1080P
     }
     val resolvedFps = when {
       resolvedRes == VideoResolutionOption.UHD_4K && cleanFps >= 60 && !supports4k60 -> 30
@@ -351,12 +352,12 @@ object StabilizationPlanner {
     useHevc: Boolean,
   ): Int {
     val avcBps = when {
-      resolution == VideoResolutionOption.UHD_4K && fps >= 60 -> 75_000_000
-      resolution == VideoResolutionOption.UHD_4K -> 50_000_000
-      fps >= 60 -> 28_000_000
-      else -> 18_000_000
+      resolution == VideoResolutionOption.UHD_4K && fps >= 60 -> 92_000_000
+      resolution == VideoResolutionOption.UHD_4K -> 62_000_000
+      fps >= 60 -> 34_000_000
+      else -> 22_000_000
     }
-    return if (useHevc) (avcBps * 0.65f).toInt() else avcBps
+    return if (useHevc) (avcBps * 0.75f).toInt() else avcBps
   }
 
   fun selectQualityOrder(

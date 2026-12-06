@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -25,6 +27,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.settings.SmoothSettingsState
 import com.example.settings.WatermarkPosition
 import com.example.settings.WatermarkStyle
@@ -33,6 +36,7 @@ import com.example.ui.icons.SfLivePhotoIcon
 import com.example.ui.theme.IosYellow
 import com.example.ui.theme.TabularNumericStyle
 import com.example.ui.theme.TextPrimary
+import kotlinx.coroutines.flow.StateFlow
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -44,7 +48,7 @@ import java.util.Locale
 @Composable
 fun FloatingFluidWatermarkOverlay(
   settings: SmoothSettingsState,
-  zoomRatio: Float,
+  zoomFlow: StateFlow<Float>,
   onTapWatermark: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
@@ -75,13 +79,19 @@ fun FloatingFluidWatermarkOverlay(
       exit = fadeOut() + scaleOut(targetScale = 0.92f),
       modifier = edgePaddingModifier,
     ) {
+      val zoomState = zoomFlow.collectAsStateWithLifecycle()
+      val zoomLabel by remember(settings.watermarkShowLensBadge) {
+        derivedStateOf {
+          if (settings.watermarkShowLensBadge) formatZoomLabel(zoomState.value) else ""
+        }
+      }
       WatermarkChipContent(
         text = settings.watermarkText.ifBlank { "SoftCam" },
         style = settings.watermarkStyle,
         glassAlpha = settings.watermarkGlassAlpha,
         showLensBadge = settings.watermarkShowLensBadge,
         showTimestamp = settings.watermarkShowTimestamp,
-        zoomLabel = formatZoomLabel(zoomRatio),
+        zoomLabel = zoomLabel,
         modifier = Modifier
           .testTag("floating_watermark_badge")
           .clickable { onTapWatermark() },

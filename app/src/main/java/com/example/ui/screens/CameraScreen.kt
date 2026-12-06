@@ -9,13 +9,13 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -25,9 +25,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,6 +59,7 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -71,6 +74,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -84,15 +88,18 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.camera.CameraUiState
 import com.example.camera.CameraViewModel
 import com.example.camera.LutPreviewMode
+import com.example.camera.ZoomSpringMath
 import com.example.lut.LutAgslPreviewEffect
 import com.example.lut.LutConstants
 import com.example.media.GalleryScreen
@@ -100,6 +107,7 @@ import com.example.settings.CameraMode
 import com.example.settings.EisMode
 import com.example.settings.FlashModeOption
 import com.example.settings.SmoothPreferencesSheet
+import com.example.settings.SmoothUiQuality
 import com.example.ui.lut.LutLibraryScreen
 import com.example.ui.components.AspectRatioMask
 import com.example.ui.components.CountdownOverlay
@@ -118,6 +126,7 @@ import com.example.ui.components.ZoomSelector
 import com.example.ui.glass.GlassButton
 import com.example.ui.glass.GlassPill
 import com.example.ui.glass.GlassSurface
+import com.example.ui.glass.LocalGlassQuality
 import com.example.ui.icons.SfFlashIcon
 import com.example.ui.icons.SfFlipCameraIcon
 import com.example.ui.icons.SfLivePhotoIcon
@@ -129,6 +138,7 @@ import com.example.ui.theme.TabularNumericStyle
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.util.HapticFeedbackHelper
+import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
 
 @Composable
@@ -195,25 +205,45 @@ fun CameraScreen(
     return
   }
 
-  if (state.isGalleryOpen) {
-    GalleryScreen(
-      onClose = { viewModel.setGalleryOpen(false) },
-    )
-    return
-  }
+  val isGalleryOpen by viewModel.isGalleryOpen.collectAsStateWithLifecycle()
 
-  CameraViewfinderContent(viewModel = viewModel, state = state)
+  Box(modifier = Modifier.fillMaxSize()) {
+    CameraViewfinderContent(
+      viewModel = viewModel,
+      state = state,
+      isGalleryOpen = isGalleryOpen,
+    )
+
+    AnimatedVisibility(
+      visible = isGalleryOpen,
+      enter = fadeIn(tween(180)),
+      exit = fadeOut(tween(180)),
+      modifier = Modifier
+        .fillMaxSize()
+        .zIndex(50f),
+    ) {
+      GalleryScreen(
+        onClose = {
+          Log.d("SoftCamGalleryExit", "CameraScreen GalleryScreen onClose -> setGalleryOpen(false)")
+          viewModel.setGalleryOpen(false)
+        },
+      )
+    }
+  }
 }
 
 @Composable
 private fun CameraViewfinderContent(
   viewModel: CameraViewModel,
   state: CameraUiState,
+  isGalleryOpen: Boolean,
 ) {
   val lifecycleOwner = LocalLifecycleOwner.current
   val localContext = LocalContext.current
   val view = LocalView.current
   val haptic = remember { HapticFeedbackHelper() }
+  val lensSwitchSnapshot by viewModel.lensSwitchSnapshot.collectAsStateWithLifecycle()
+  val glassQuality = LocalGlassQuality.current
 
   LaunchedEffect(state.liveConfirmCounter) {
     if (state.liveConfirmCounter > 0) {
@@ -259,15 +289,14 @@ private fun CameraViewfinderContent(
     label = "flip_rotation",
   )
 
-  val crossfadeBlur by animateDpAsState(
-    targetValue = if (state.isSwitchingCamera) 14.dp else 0.dp,
-    animationSpec = tween(120),
-    label = "lens_crossfade_blur",
-  )
-
-  val smoothFrameScale = if (state.isRecording && state.settings.smoothFrameGyro) 1.035f else 1.0f
   val smoothOffsetX = if (state.isRecording && state.settings.smoothFrameGyro) state.telemetry.smoothOffsetX else 0f
   val smoothOffsetY = if (state.isRecording && state.settings.smoothFrameGyro) state.telemetry.smoothOffsetY else 0f
+  val smoothOffsetMag = kotlin.math.hypot(smoothOffsetX, smoothOffsetY)
+  val smoothFrameScale = if (state.isRecording && state.settings.smoothFrameGyro && smoothOffsetMag > 0.5f) {
+    (1.0f + (smoothOffsetMag / 40f).coerceIn(0.005f, 0.02f)).coerceAtMost(1.02f)
+  } else {
+    1.0f
+  }
 
   Box(
     modifier = Modifier
@@ -305,7 +334,7 @@ private fun CameraViewfinderContent(
       }
     }
 
-    // Full-bleed CameraX PreviewView with WYSIWYG GLES SurfaceProcessor / AGSL fallback
+    // Full-bleed CameraX PreviewView with WYSIWYG GLES SurfaceProcessor / AGSL fallback (never blurred live)
     AndroidView(
       factory = { ctx ->
         PreviewView(ctx).apply {
@@ -323,30 +352,97 @@ private fun CameraViewfinderContent(
           translationX = smoothOffsetX
           translationY = smoothOffsetY
           renderEffect = agslRenderEffect
-        }
-        .then(if (crossfadeBlur > 0.5.dp) Modifier.blur(crossfadeBlur) else Modifier),
+        },
     )
 
-    // Gesture surface over viewfinder: pinch-to-zoom, tap-to-focus, long-press AE/AF lock, swipe modes
-    val latestZoom by rememberUpdatedState(state.zoomRatio)
+    // Subtle Focus Peaking edge highlight overlay when enabled by user
+    if (state.settings.focusPeakingEnabled && state.focusPeakingOverlay != null && !state.focusPeakingOverlay.isRecycled) {
+      Image(
+        bitmap = state.focusPeakingOverlay.asImageBitmap(),
+        contentDescription = stringResource(R.string.focus_peaking_title),
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize(),
+      )
+    }
+
+    // Static frozen bitmap crossfade mask during physical lens switch or camera flip
+    AnimatedVisibility(
+      visible = (state.isLensCrossfading || state.isSwitchingCamera) && lensSwitchSnapshot != null,
+      enter = fadeIn(tween(40)),
+      exit = fadeOut(tween(160)),
+      modifier = Modifier.fillMaxSize(),
+    ) {
+      lensSwitchSnapshot?.let { snap ->
+        val applyStaticBlur = glassQuality == SmoothUiQuality.FULL && !state.degradedGlassByPerf
+        Image(
+          bitmap = snap.asImageBitmap(),
+          contentDescription = null,
+          contentScale = ContentScale.Crop,
+          modifier = Modifier
+            .fillMaxSize()
+            .then(if (applyStaticBlur) Modifier.blur(8.dp) else Modifier),
+        )
+      }
+    }
+
+    // Gesture surface over viewfinder: pinch-to-zoom (no restarts), tap-to-focus, AE/AF lock, swipe modes
+    val latestMinZoom by rememberUpdatedState(state.capabilities.ultraWideMinZoom)
+    val latestMaxZoom by rememberUpdatedState(state.capabilities.maxZoomRatio)
+    val latestZoomStops by rememberUpdatedState(state.capabilities.availableZoomStops)
+    val latestGalleryOpen by rememberUpdatedState(isGalleryOpen)
     Box(
       modifier = Modifier
         .fillMaxSize()
-        .pointerInput(state.capabilities.ultraWideMinZoom, state.capabilities.maxZoomRatio) {
-          detectTransformGestures { _, _, zoomChange, _ ->
-            if (zoomChange != 1f) {
-              val next = (latestZoom * zoomChange).coerceIn(
-                state.capabilities.ultraWideMinZoom,
-                state.capabilities.maxZoomRatio,
-              )
-              viewModel.setZoomContinuous(next)
+        .pointerInput(Unit) {
+          awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false)
+            if (latestGalleryOpen) return@awaitEachGesture
+            var pinchActive = false
+            var startZoom = 1f
+            var cumulativeScale = 1f
+            while (true) {
+              val event = awaitPointerEvent(PointerEventPass.Main)
+              val pressed = event.changes.count { it.pressed }
+              if (pressed == 0) {
+                if (pinchActive) {
+                  pinchActive = false
+                  if (viewModel.snapPinchZoomToStopIfNear(latestZoomStops)) {
+                    haptic.tick(view)
+                  }
+                }
+                break
+              }
+              if (pressed >= 2) {
+                if (!pinchActive) {
+                  pinchActive = true
+                  startZoom = viewModel.zoomRatio.value
+                  cumulativeScale = 1f
+                }
+                val zoomChange = event.calculateZoom()
+                if (zoomChange != 1f) {
+                  cumulativeScale *= zoomChange
+                  val next = ZoomSpringMath.computePinchZoom(
+                    startZoom = startZoom,
+                    cumulativeScale = cumulativeScale,
+                    minZoom = latestMinZoom,
+                    maxZoom = latestMaxZoom,
+                  )
+                  viewModel.setZoomContinuous(next)
+                }
+                event.changes.forEach { it.consume() }
+              } else if (pinchActive) {
+                pinchActive = false
+                if (viewModel.snapPinchZoomToStopIfNear(latestZoomStops)) {
+                  haptic.tick(view)
+                }
+              }
             }
           }
         }
         .pointerInput(viewfinderSize) {
           detectTapGestures(
             onTap = { offset ->
-              if (viewfinderSize.width > 0 && viewfinderSize.height > 0) {
+              if (!latestGalleryOpen && viewfinderSize.width > 0 && viewfinderSize.height > 0) {
                 viewModel.onTapToFocus(
                   normX = offset.x / viewfinderSize.width,
                   normY = offset.y / viewfinderSize.height,
@@ -355,7 +451,7 @@ private fun CameraViewfinderContent(
               }
             },
             onLongPress = { offset ->
-              if (viewfinderSize.width > 0 && viewfinderSize.height > 0) {
+              if (!latestGalleryOpen && viewfinderSize.width > 0 && viewfinderSize.height > 0) {
                 haptic.heavyLock(view)
                 viewModel.onTapToFocus(
                   normX = offset.x / viewfinderSize.width,
@@ -372,6 +468,7 @@ private fun CameraViewfinderContent(
             onDragEnd = { dragX = 0f },
             onDragCancel = { dragX = 0f },
           ) { _, dragAmount ->
+            if (latestGalleryOpen) return@detectHorizontalDragGestures
             dragX += dragAmount
             val modes = CameraMode.entries
             val idx = modes.indexOf(state.mode)
@@ -427,7 +524,7 @@ private fun CameraViewfinderContent(
     // Floating customizable Fluid Glass Watermark preview (tappable to customize)
     FloatingFluidWatermarkOverlay(
       settings = state.settings,
-      zoomRatio = state.zoomRatio,
+      zoomFlow = viewModel.zoomRatio,
       onTapWatermark = {
         haptic.tick(view)
         viewModel.setWatermarkSheetOpen(true)
@@ -652,12 +749,31 @@ private fun CameraViewfinderContent(
         }
       }
 
-      if (state.zoomRatio > state.capabilities.opticalZoomThreshold + 0.1f && !state.isQuickSettingsOpen) {
-        GlassSurface(shape = RoundedCornerShape(999.dp), tintAlpha = 0.42f) {
+      DigitalZoomHintBadge(
+        zoomFlow = viewModel.zoomRatio,
+        threshold = state.capabilities.opticalZoomThreshold,
+        visibleWhenPanelClosed = !state.isQuickSettingsOpen,
+      )
+
+      if (state.focusReticle?.locked == true) {
+        GlassSurface(shape = RoundedCornerShape(999.dp), tintAlpha = 0.50f) {
           Text(
-            text = stringResource(R.string.photo_digital_zoom_hint),
-            color = TextSecondary,
+            text = stringResource(R.string.focus_locked_badge),
+            color = IosYellow,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+          )
+        }
+      }
+
+      if (state.settings.showIspDebugBadge && state.ispVerification != null) {
+        GlassSurface(shape = RoundedCornerShape(999.dp), tintAlpha = 0.58f) {
+          Text(
+            text = state.ispVerification.summaryText,
+            color = if (state.ispVerification.allMatched) TextPrimary else IosYellow,
             fontSize = 10.5.sp,
+            fontWeight = FontWeight.Medium,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
           )
         }
@@ -771,7 +887,7 @@ private fun CameraViewfinderContent(
 
       ZoomDial(
         visible = state.isZoomDialOpen,
-        currentZoom = state.zoomRatio,
+        zoomFlow = viewModel.zoomRatio,
         minZoom = state.capabilities.ultraWideMinZoom,
         maxZoom = state.capabilities.maxZoomRatio,
         zoomStops = state.capabilities.availableZoomStops,
@@ -782,7 +898,7 @@ private fun CameraViewfinderContent(
       if (!state.isZoomDialOpen) {
         ZoomSelector(
           zoomStops = state.capabilities.availableZoomStops,
-          currentZoom = state.zoomRatio,
+          zoomFlow = viewModel.zoomRatio,
           minZoom = state.capabilities.ultraWideMinZoom,
           maxZoom = state.capabilities.maxZoomRatio,
           onSelectStop = viewModel::selectZoomStop,
@@ -947,6 +1063,10 @@ private fun CameraViewfinderContent(
           onToggleAutoNightMode = viewModel::setAutoNightModeEnabled,
           onToggleSmartHoldStill = viewModel::setSmartHoldStillEnabled,
           onToggleMaxResolution = viewModel::setMaxResolutionEnabled,
+          onSelectSharpnessLevel = viewModel::setSharpnessLevel,
+          onToggleHeic10Bit = viewModel::setHeic10BitEnabled,
+          onToggleFocusPeaking = viewModel::setFocusPeakingEnabled,
+          onToggleShowIspDebug = viewModel::setShowIspDebugBadge,
           onSelectVideoResolution = viewModel::setVideoResolution,
           onSelectVideoPriority = viewModel::setVideoPriority,
           onToggleSaveSpaceHevc = viewModel::setSaveSpaceHevcEnabled,
@@ -955,6 +1075,7 @@ private fun CameraViewfinderContent(
           onToggleLiveAudio = viewModel::setLiveAudioEnabled,
           onToggleSeparateLiveVideo = viewModel::setSaveSeparateLiveVideo,
           onToggleHoldStillHint = viewModel::setLiveHoldStillHintEnabled,
+          onToggleLiveClipStabilization = viewModel::setLiveClipStabilizationEnabled,
           onDismiss = { viewModel.setSmoothSheetOpen(false) },
           modifier = Modifier.clickable(enabled = false) {},
         )
@@ -989,7 +1110,7 @@ private fun CameraViewfinderContent(
       ) {
         WatermarkSettingsSheet(
           settings = state.settings,
-          currentZoom = state.zoomRatio,
+          zoomFlow = viewModel.zoomRatio,
           onToggleEnabled = viewModel::setWatermarkEnabled,
           onSelectStyle = viewModel::setWatermarkStyle,
           onChangeText = viewModel::setWatermarkText,
@@ -1037,6 +1158,34 @@ private fun CameraViewfinderContent(
         onImportUris = viewModel::importLuts,
         onDismissFeedback = viewModel::dismissLutFeedback,
         onClose = { viewModel.setLutLibraryOpen(false) },
+      )
+    }
+  }
+}
+
+@Composable
+private fun DigitalZoomHintBadge(
+  zoomFlow: StateFlow<Float>,
+  threshold: Float,
+  visibleWhenPanelClosed: Boolean,
+) {
+  val zoomState = zoomFlow.collectAsStateWithLifecycle()
+  val visible by remember(threshold, visibleWhenPanelClosed) {
+    derivedStateOf {
+      visibleWhenPanelClosed && zoomState.value > threshold + 0.1f
+    }
+  }
+  AnimatedVisibility(
+    visible = visible,
+    enter = fadeIn(tween(140)),
+    exit = fadeOut(tween(140)),
+  ) {
+    GlassSurface(shape = RoundedCornerShape(999.dp), tintAlpha = 0.42f) {
+      Text(
+        text = stringResource(R.string.photo_digital_zoom_hint),
+        color = TextSecondary,
+        fontSize = 10.5.sp,
+        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
       )
     }
   }

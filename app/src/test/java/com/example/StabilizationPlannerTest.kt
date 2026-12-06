@@ -179,6 +179,7 @@ class StabilizationPlannerTest {
     assertEquals(StabilizationKind.SOFTWARE_GYRO, swPlan.kind)
     assertTrue(swPlan.useSoftwareGyroCrop)
     assertEquals("Stabil (SW)", swPlan.pillLabel)
+    assertTrue(swPlan.statusReason?.contains("7.5%") == true)
 
     val nonePlanWhenLutActive = StabilizationPlanner.plan(
       baseInput(
@@ -196,13 +197,39 @@ class StabilizationPlannerTest {
   }
 
   @Test
+  fun autoResolution_prefers4kWhenSupportedOtherwise1080p() {
+    val uhdAutoPlan = StabilizationPlanner.plan(
+      baseInput(
+        requestedResolution = VideoResolutionOption.AUTO,
+        requestedFps = 30,
+        supports4k30 = true,
+      ),
+    )
+    assertEquals(VideoResolutionOption.UHD_4K, uhdAutoPlan.resolvedResolution)
+    assertEquals(30, uhdAutoPlan.resolvedFps)
+
+    val fhdFallbackPlan = StabilizationPlanner.plan(
+      baseInput(
+        requestedResolution = VideoResolutionOption.AUTO,
+        requestedFps = 30,
+        supports4k30 = false,
+        supports4k60 = false,
+      ),
+    )
+    assertEquals(VideoResolutionOption.FHD_1080P, fhdFallbackPlan.resolvedResolution)
+    assertEquals(30, fhdFallbackPlan.resolvedFps)
+  }
+
+  @Test
   fun recommendVideoBitrate_scalesForResolutionFpsAndHevc() {
     val avc1080p30 = StabilizationPlanner.recommendVideoBitrate(VideoResolutionOption.FHD_1080P, 30, useHevc = false)
     val hevc1080p30 = StabilizationPlanner.recommendVideoBitrate(VideoResolutionOption.FHD_1080P, 30, useHevc = true)
+    val avc4k30 = StabilizationPlanner.recommendVideoBitrate(VideoResolutionOption.UHD_4K, 30, useHevc = false)
     val avc4k60 = StabilizationPlanner.recommendVideoBitrate(VideoResolutionOption.UHD_4K, 60, useHevc = false)
 
-    assertEquals(18_000_000, avc1080p30)
-    assertTrue(hevc1080p30 in 11_000_000..12_000_000)
-    assertEquals(75_000_000, avc4k60)
+    assertEquals(22_000_000, avc1080p30)
+    assertTrue(hevc1080p30 in 16_000_000..17_000_000)
+    assertEquals(62_000_000, avc4k30)
+    assertEquals(92_000_000, avc4k60)
   }
 }

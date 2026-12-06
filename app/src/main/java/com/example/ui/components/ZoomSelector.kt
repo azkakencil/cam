@@ -19,9 +19,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -34,19 +34,21 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.glass.GlassSurface
 import com.example.ui.theme.IosYellow
 import com.example.ui.theme.SoftCamBlack
 import com.example.ui.theme.TabularNumericStyle
 import com.example.ui.theme.TextSecondary
 import com.example.util.HapticFeedbackHelper
+import kotlinx.coroutines.flow.StateFlow
 import java.util.Locale
 import kotlin.math.abs
 
 @Composable
 fun ZoomSelector(
   zoomStops: List<Float>,
-  currentZoom: Float,
+  zoomFlow: StateFlow<Float>,
   minZoom: Float,
   maxZoom: Float,
   onSelectStop: (Float) -> Unit,
@@ -57,9 +59,16 @@ fun ZoomSelector(
 ) {
   val view = LocalView.current
   val haptic = remember { HapticFeedbackHelper() }
-  val latestZoom by rememberUpdatedState(currentZoom)
-  val closestStop = remember(zoomStops, currentZoom) {
-    zoomStops.minByOrNull { abs(it - currentZoom) } ?: 1.0f
+  val zoomState = zoomFlow.collectAsStateWithLifecycle()
+
+  val closestStop by remember(zoomStops) {
+    derivedStateOf {
+      val z = zoomState.value
+      zoomStops.minByOrNull { abs(it - z) } ?: 1.0f
+    }
+  }
+  val activeZoomLabel by remember {
+    derivedStateOf { formatZoomLabel(zoomState.value) }
   }
 
   GlassSurface(
@@ -69,7 +78,7 @@ fun ZoomSelector(
         var dragZoom = 1.0f
         detectDragGesturesAfterLongPress(
           onDragStart = {
-            dragZoom = latestZoom
+            dragZoom = zoomFlow.value
             haptic.confirm(view)
             onOpenDial()
           },
@@ -112,11 +121,7 @@ fun ZoomSelector(
           label = "zoom_item_fg",
         )
 
-        val displayText = if (isActive) {
-          formatZoomLabel(currentZoom)
-        } else {
-          formatZoomStop(stop)
-        }
+        val displayText = if (isActive) activeZoomLabel else formatZoomStop(stop)
 
         Box(
           modifier = Modifier

@@ -181,12 +181,14 @@ class SoftwareStabProcessor(
     lastFrameMs = nowMs
 
     val (gx, gy) = motionAnalyzer.currentGyroRates()
-    val maxMargin = 0.085f
-    val targetX = (-gy * 0.024f).coerceIn(-maxMargin, maxMargin)
-    val targetY = (gx * 0.024f).coerceIn(-maxMargin, maxMargin)
+    val maxMargin = 0.068f
+    val targetX = (-gy * 0.022f).coerceIn(-maxMargin, maxMargin)
+    val targetY = (gx * 0.022f).coerceIn(-maxMargin, maxMargin)
     smoothShiftX = (smoothShiftX * 0.72f + targetX * 0.28f).coerceIn(-maxMargin, maxMargin)
     smoothShiftY = (smoothShiftY * 0.72f + targetY * 0.28f).coerceIn(-maxMargin, maxMargin)
 
+    val shiftMag = kotlin.math.hypot(smoothShiftX, smoothShiftY)
+    val dynamicScale = (1.015f + shiftMag * 0.90f).coerceIn(1.015f, 1.075f)
     val ts = st.timestamp
     for ((outObj, eglSurf) in outputEglSurfaces) {
       val surf = outputSurfaces[outObj] ?: continue
@@ -196,7 +198,7 @@ class SoftwareStabProcessor(
 
       Matrix.setIdentityM(mvpMatrix, 0)
       Matrix.translateM(mvpMatrix, 0, smoothShiftX, smoothShiftY, 0f)
-      Matrix.scaleM(mvpMatrix, 0, 1.11f, 1.11f, 1f) // ~10% margin crop
+      Matrix.scaleM(mvpMatrix, 0, dynamicScale, dynamicScale, 1f)
 
       outObj.updateTransformMatrix(stMatrix, stMatrix)
       GLES20.glUseProgram(programId)

@@ -22,6 +22,9 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -30,6 +33,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.settings.GlassChip
 import com.example.settings.SmoothSettingsState
 import com.example.settings.WatermarkPosition
@@ -43,13 +47,14 @@ import com.example.ui.theme.SoftCamBlack
 import com.example.ui.theme.TabularNumericStyle
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun WatermarkSettingsSheet(
   settings: SmoothSettingsState,
-  currentZoom: Float,
+  zoomFlow: StateFlow<Float>,
   onToggleEnabled: (Boolean) -> Unit,
   onSelectStyle: (WatermarkStyle) -> Unit,
   onChangeText: (String) -> Unit,
@@ -121,13 +126,17 @@ fun WatermarkSettingsSheet(
               .padding(vertical = 4.dp),
             contentAlignment = Alignment.Center,
           ) {
+            val zoomState = zoomFlow.collectAsStateWithLifecycle()
+            val zoomLabel by remember {
+              derivedStateOf { formatZoomLabel(zoomState.value) }
+            }
             WatermarkChipContent(
               text = settings.watermarkText.ifBlank { "SoftCam" },
               style = settings.watermarkStyle,
               glassAlpha = settings.watermarkGlassAlpha,
               showLensBadge = settings.watermarkShowLensBadge,
               showTimestamp = settings.watermarkShowTimestamp,
-              zoomLabel = formatZoomLabel(currentZoom),
+              zoomLabel = zoomLabel,
             )
           }
         }

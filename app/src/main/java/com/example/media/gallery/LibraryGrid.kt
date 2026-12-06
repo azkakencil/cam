@@ -1,5 +1,6 @@
 package com.example.media.gallery
 
+import android.util.Log
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -25,6 +26,8 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -35,6 +38,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.ui.zIndex
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
@@ -59,6 +63,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
@@ -151,11 +156,11 @@ fun LibraryGrid(
 
   val targetThumbPx = remember(state.columns) {
     when (state.columns) {
-      1 -> 960
-      2 -> 540
-      3 -> 360
-      4 -> 260
-      else -> 210
+      1 -> 1080
+      2 -> 640
+      3 -> 420
+      4 -> 320
+      else -> 240
     }
   }
 
@@ -446,33 +451,44 @@ fun LibraryGrid(
     Box(
       modifier = Modifier
         .fillMaxWidth()
+        .zIndex(20f)
+        .displayCutoutPadding()
         .statusBarsPadding()
-        .padding(horizontal = 14.dp, vertical = 8.dp)
+        .padding(horizontal = 10.dp, vertical = 6.dp)
         .align(Alignment.TopCenter),
     ) {
       Row(
-        modifier = Modifier.fillMaxWidth().height(44.dp),
+        modifier = Modifier.fillMaxWidth().height(52.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
       ) {
-        // Left: Back to Camera
-        GlassSurface(
-          shape = CircleShape,
-          tintAlpha = 0.42f,
-          tintColor = Color(0xFF1C1C1E),
-          blurRadius = 18.dp,
-          enableTouchMorph = true,
+        // Left: Enlarged >=56dp hitbox around Back-to-Camera button outside GlassSurface
+        val backDesc = stringResource(R.string.cd_gallery_back)
+        Box(
           modifier = Modifier
-            .size(44.dp)
+            .defaultMinSize(minWidth = 56.dp, minHeight = 56.dp)
+            .size(56.dp)
             .clip(CircleShape)
+            .semantics { contentDescription = backDesc }
+            .testTag("gallery_back_button")
             .clickable {
+              Log.d("SoftCamGalleryExit", "LibraryGrid back button clicked -> onClose")
               haptic.tick(view)
               onClose()
-            }
-            .testTag("gallery_back_button"),
+            },
+          contentAlignment = Alignment.Center,
         ) {
-          Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            SfChevronBackIcon(tint = TextPrimary, size = 19.dp)
+          GlassSurface(
+            shape = CircleShape,
+            tintAlpha = 0.46f,
+            tintColor = Color(0xFF1C1C1E),
+            blurRadius = 18.dp,
+            enableTouchMorph = false,
+            modifier = Modifier.size(44.dp),
+          ) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+              SfChevronBackIcon(tint = TextPrimary, size = 19.dp)
+            }
           }
         }
 
@@ -664,13 +680,18 @@ private fun GridMediaCell(
       )
       .testTag("grid_item_$visibleIndex"),
   ) {
+    val thumbContext = LocalContext.current
     AsyncImage(
-      model = remember(item.uri, item.isVideo, targetThumbPx) {
-        GalleryThumbRequest(item.uri, item.isVideo, targetThumbPx)
+      model = remember(thumbContext, item.uri, item.isVideo, targetThumbPx) {
+        coil.request.ImageRequest.Builder(thumbContext)
+          .data(GalleryThumbRequest(item.uri, item.isVideo, targetThumbPx))
+          .size(targetThumbPx, targetThumbPx)
+          .build()
       },
       imageLoader = thumbLoader,
       contentDescription = null,
       contentScale = ContentScale.Crop,
+      filterQuality = FilterQuality.High,
       modifier = Modifier.fillMaxSize(),
     )
 

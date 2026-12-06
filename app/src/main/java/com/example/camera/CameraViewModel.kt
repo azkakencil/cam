@@ -26,6 +26,7 @@ import com.example.settings.EisMode
 import com.example.settings.FlashModeOption
 import com.example.settings.PhotoFormat
 import com.example.settings.PhotoQualityPreset
+import com.example.settings.SharpnessLevel
 import com.example.settings.SmoothPreferencesRepository
 import com.example.settings.SmoothPreset
 import com.example.settings.SmoothSettingsState
@@ -46,11 +47,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import android.util.Log
 import java.io.File
 import javax.inject.Inject
 
@@ -112,14 +115,16 @@ data class CameraUiState(
     useVideoStabilization = false,
     useOis = false,
     useSoftwareGyroCrop = false,
-    resolvedResolution = VideoResolutionOption.FHD_1080P,
+    resolvedResolution = VideoResolutionOption.AUTO,
     resolvedFps = 30,
-    targetVideoBitrateBps = 18_000_000,
+    targetVideoBitrateBps = 22_000_000,
     pillLabel = null,
   ),
   val activeExtensionBadge: String? = null,
   val isNightCaptureActive: Boolean = false,
   val isSteadyWaitActive: Boolean = false,
+  val ispVerification: PhotoQualityConfig.IspVerificationResult? = null,
+  val focusPeakingOverlay: Bitmap? = null,
 )
 
 private data class LutUiBundle(
@@ -138,6 +143,8 @@ private data class QualityStabBundle(
   val extBadge: String?,
   val nightActive: Boolean,
   val steadyWait: Boolean,
+  val ispVerification: PhotoQualityConfig.IspVerificationResult?,
+  val focusPeakingOverlay: Bitmap?,
 )
 
 @HiltViewModel
@@ -213,14 +220,23 @@ class CameraViewModel @Inject constructor(
     cameraController.activeExtensionBadge,
     cameraController.isNightCaptureActive,
     cameraController.isSteadyWaitActive,
-  ) { plan, badge, night, steady ->
+    cameraController.ispVerification,
+    cameraController.focusPeakingOverlay,
+  ) { values ->
     QualityStabBundle(
-      plan = plan,
-      extBadge = badge,
-      nightActive = night,
-      steadyWait = steady,
+      plan = values[0] as StabilizationPlan,
+      extBadge = values[1] as String?,
+      nightActive = values[2] as Boolean,
+      steadyWait = values[3] as Boolean,
+      ispVerification = values[4] as PhotoQualityConfig.IspVerificationResult?,
+      focusPeakingOverlay = values[5] as Bitmap?,
     )
   }
+
+  val zoomRatio: StateFlow<Float> = cameraController.currentZoom
+  val zoomTarget: StateFlow<Float> = cameraController.zoomTarget
+  val isGalleryOpen: StateFlow<Boolean> = galleryOpenFlow.asStateFlow()
+  val lensSwitchSnapshot: StateFlow<Bitmap?> = cameraController.lensSwitchSnapshot
 
   val uiState: StateFlow<CameraUiState> = combine(
     preferences.settingsFlow,
@@ -228,7 +244,6 @@ class CameraViewModel @Inject constructor(
     modeFlow,
     lensFacingFlow,
     flashModeFlow,
-    cameraController.currentZoom,
     zoomDialOpenFlow,
     lensCrossfadeFlow,
     switchingCameraFlow,
@@ -236,7 +251,6 @@ class CameraViewModel @Inject constructor(
     smoothSheetOpenFlow,
     proSheetOpenFlow,
     watermarkSheetOpenFlow,
-    galleryOpenFlow,
     proControlsFlow,
     focusReticleFlow,
     countdownFlow,
@@ -266,38 +280,36 @@ class CameraViewModel @Inject constructor(
     val mode = values[2] as CameraMode
     val facing = values[3] as Int
     val flash = values[4] as FlashModeOption
-    val zoom = values[5] as Float
-    val dialOpen = values[6] as Boolean
-    val crossfade = values[7] as Boolean
-    val switching = values[8] as Boolean
-    val quickOpen = values[9] as Boolean
-    val smoothOpen = values[10] as Boolean
-    val proOpen = values[11] as Boolean
-    val watermarkOpen = values[12] as Boolean
-    val galleryOpen = values[13] as Boolean
-    val pro = values[14] as ProControlsState
-    val reticle = values[15] as FocusReticleState?
-    val countdown = values[16] as Int
-    val capturing = values[17] as Boolean
-    val livePulsing = values[18] as Boolean
-    val recording = values[19] as Boolean
-    val recMs = values[20] as Long
-    val macro = values[21] as Boolean
-    val panoCap = values[22] as Boolean
-    val hist = (values[23] as? List<*>)?.filterIsInstance<Float>().orEmpty()
-    val telemetry = values[24] as MotionTelemetry
-    val gallery = (values[25] as? List<*>)?.filterIsInstance<SoftCamMediaItem>().orEmpty()
-    val toast = values[26] as String?
-    val camError = values[27] as String?
-    val perfDegraded = values[28] as Boolean
-    val flashOverlay = values[29] as Boolean
-    val liveThumb = values[30] as Bitmap?
-    val holdStill = values[31] as Boolean
-    val liveConfirm = values[32] as Int
-    val busyReject = values[33] as Int
-    val screenFlashActive = values[34] as Boolean
-    val lutBundle = values[35] as LutUiBundle
-    val qsBundle = values[36] as QualityStabBundle
+    val dialOpen = values[5] as Boolean
+    val crossfade = values[6] as Boolean
+    val switching = values[7] as Boolean
+    val quickOpen = values[8] as Boolean
+    val smoothOpen = values[9] as Boolean
+    val proOpen = values[10] as Boolean
+    val watermarkOpen = values[11] as Boolean
+    val pro = values[12] as ProControlsState
+    val reticle = values[13] as FocusReticleState?
+    val countdown = values[14] as Int
+    val capturing = values[15] as Boolean
+    val livePulsing = values[16] as Boolean
+    val recording = values[17] as Boolean
+    val recMs = values[18] as Long
+    val macro = values[19] as Boolean
+    val panoCap = values[20] as Boolean
+    val hist = (values[21] as? List<*>)?.filterIsInstance<Float>().orEmpty()
+    val telemetry = values[22] as MotionTelemetry
+    val gallery = (values[23] as? List<*>)?.filterIsInstance<SoftCamMediaItem>().orEmpty()
+    val toast = values[24] as String?
+    val camError = values[25] as String?
+    val perfDegraded = values[26] as Boolean
+    val flashOverlay = values[27] as Boolean
+    val liveThumb = values[28] as Bitmap?
+    val holdStill = values[29] as Boolean
+    val liveConfirm = values[30] as Int
+    val busyReject = values[31] as Int
+    val screenFlashActive = values[32] as Boolean
+    val lutBundle = values[33] as LutUiBundle
+    val qsBundle = values[34] as QualityStabBundle
 
     CameraUiState(
       settings = settings,
@@ -305,7 +317,6 @@ class CameraViewModel @Inject constructor(
       mode = mode,
       lensFacing = facing,
       flashMode = flash,
-      zoomRatio = zoom,
       isZoomDialOpen = dialOpen,
       isLensCrossfading = crossfade,
       isSwitchingCamera = switching,
@@ -315,7 +326,6 @@ class CameraViewModel @Inject constructor(
       isProSheetOpen = proOpen,
       isWatermarkSheetOpen = watermarkOpen,
       isLutLibraryOpen = lutBundle.isLibraryOpen,
-      isGalleryOpen = galleryOpen,
       proControls = pro,
       focusReticle = reticle,
       countdownRemaining = countdown,
@@ -348,6 +358,8 @@ class CameraViewModel @Inject constructor(
       activeExtensionBadge = qsBundle.extBadge,
       isNightCaptureActive = qsBundle.nightActive,
       isSteadyWaitActive = qsBundle.steadyWait,
+      ispVerification = qsBundle.ispVerification,
+      focusPeakingOverlay = qsBundle.focusPeakingOverlay,
     )
   }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), CameraUiState())
 
@@ -520,10 +532,9 @@ class CameraViewModel @Inject constructor(
 
   fun selectZoomStop(targetZoom: Float) {
     onUserInteraction()
-    val duration = uiState.value.settings.zoomSpeed.durationMs
     cameraController.animateZoomTo(
       targetZoom = targetZoom,
-      durationMs = duration,
+      speed = uiState.value.settings.zoomSpeed,
       onLensCrossfade = { triggerLensCrossfade() },
     )
   }
@@ -531,6 +542,15 @@ class CameraViewModel @Inject constructor(
   fun setZoomContinuous(zoom: Float) {
     onUserInteraction()
     cameraController.setZoomImmediate(zoom)
+  }
+
+  fun snapPinchZoomToStopIfNear(zoomStops: List<Float>): Boolean {
+    val snapTarget = ZoomSpringMath.findSoftSnapStop(
+      currentZoom = zoomRatio.value,
+      stops = zoomStops,
+    ) ?: return false
+    selectZoomStop(snapTarget)
+    return true
   }
 
   fun setZoomDialOpen(open: Boolean) {
@@ -541,8 +561,9 @@ class CameraViewModel @Inject constructor(
   private fun triggerLensCrossfade() {
     viewModelScope.launch {
       lensCrossfadeFlow.value = true
-      delay(150L)
+      delay(165L)
       lensCrossfadeFlow.value = false
+      cameraController.clearLensSwitchSnapshot()
     }
   }
 
@@ -710,10 +731,12 @@ class CameraViewModel @Inject constructor(
   }
 
   fun setGalleryOpen(open: Boolean) {
-    if (open) {
-      cameraController.unbindCamera()
-    }
+    Log.d("SoftCamGalleryExit", "CameraViewModel.setGalleryOpen($open)")
     galleryOpenFlow.value = open
+    cameraController.setGalleryPaused(open)
+    if (!open) {
+      mediaRepository.refreshGallery()
+    }
   }
 
   // Quick Settings updates
@@ -887,6 +910,25 @@ class CameraViewModel @Inject constructor(
       preferences.updateMaxResolutionEnabled(enabled)
       rebindCurrent()
     }
+  }
+
+  fun setSharpnessLevel(level: SharpnessLevel) {
+    viewModelScope.launch { preferences.updateSharpnessLevel(level) }
+  }
+
+  fun setHeic10BitEnabled(enabled: Boolean) {
+    viewModelScope.launch { preferences.updateHeic10BitEnabled(enabled) }
+  }
+
+  fun setFocusPeakingEnabled(enabled: Boolean) {
+    viewModelScope.launch {
+      preferences.updateFocusPeakingEnabled(enabled)
+      rebindCurrent()
+    }
+  }
+
+  fun setShowIspDebugBadge(enabled: Boolean) {
+    viewModelScope.launch { preferences.updateShowIspDebugBadge(enabled) }
   }
 
   fun setVideoResolution(resolution: VideoResolutionOption) {
@@ -1065,6 +1107,11 @@ class CameraViewModel @Inject constructor(
   fun setLiveHoldStillHintEnabled(enabled: Boolean) {
     onUserInteraction()
     viewModelScope.launch { preferences.updateLiveHoldStillHintEnabled(enabled) }
+  }
+
+  fun setLiveClipStabilizationEnabled(enabled: Boolean) {
+    onUserInteraction()
+    viewModelScope.launch { preferences.updateLiveClipStabilizationEnabled(enabled) }
   }
 
   // Gallery actions
