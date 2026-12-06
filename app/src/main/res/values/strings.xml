@@ -70,4 +70,44 @@
     <string name="cd_lut_import">Impor file LUT dari perangkat</string>
     <string name="cd_lut_favorite">Tandai LUT favorit</string>
     <string name="cd_lut_clear_search">Bersihkan pencarian LUT</string>
+
+    <!-- Galeri & Viewer ala Foto iOS -->
+    <string name="gallery_tab_library">Pustaka</string>
+    <string name="gallery_tab_favorites">Favorit</string>
+    <string name="gallery_select">Pilih</string>
+    <string name="gallery_done">Selesai</string>
+    <string name="gallery_select_items">Pilih Item</string>
+    <string name="gallery_selected_count">%1$d Dipilih</string>
+    <string name="gallery_empty_sub">Ambil foto atau video pertama Anda di SoftCam.</string>
+    <string name="gallery_favorites_empty">Belum Ada Favorit</string>
+    <string name="gallery_favorites_empty_sub">Ketuk ikon hati di penampil foto untuk menambahkan foto atau video ke Favorit.</string>
+    <string name="gallery_live_hint_once">Tahan foto untuk memutar Live</string>
+    <string name="live_effect_live">Live</string>
+    <string name="live_effect_loop">Loop</string>
+    <string name="live_effect_bounce">Bouncing</string>
+    <string name="live_effect_long_exposure">Eksposur Lama</string>
+    <string name="live_effect_off">Mati</string>
+    <string name="viewer_menu_info">Info</string>
+    <string name="viewer_menu_share">Bagikan</string>
+    <string name="viewer_menu_save_copy">Simpan Salinan</string>
+    <string name="viewer_menu_delete">Hapus</string>
+    <string name="info_location_label">Lokasi</string>
+    <string name="gallery_delete_photo_title">Hapus Foto Ini?</string>
+    <string name="gallery_delete_video_title">Hapus Video Ini?</string>
+    <string name="gallery_delete_multi_title">Hapus %1$d Item?</string>
+    <string name="gallery_delete_single_message">Item ini akan dihapus permanen dari galeri perangkat Anda.</string>
+    <string name="gallery_delete_multi_message">%1$d item yang dipilih akan dihapus permanen dari perangkat Anda.</string>
+    <string name="cd_favorite">Tandai favorit</string>
+    <string name="cd_info">Tampilkan detail info</string>
+    <string name="cd_mute_audio">Bisukan suara</string>
+    <string name="cd_unmute_audio">Nyalakan suara</string>
+
+    <!-- Kualitas Foto & Stabilisasi Otomatis -->
+    <string name="photo_quality_section">Kualitas Foto</string>
+    <string name="photo_night_badge">Malam</string>
+    <string name="photo_night_capturing">Memotret Malam — tahan sebentar…</string>
+    <string name="photo_steady_wait">Menahan momen stabil…</string>
+    <string name="photo_digital_zoom_hint">Zoom digital — ketajaman optik berkurang</string>
+    <string name="stab_section_title">Stabilisasi &amp; Video Otomatis</string>
+    <string name="eis_auto_note">Mode Otomatis memutus crop saat kamera diam di tripod (OIS saja) dan mengaktifkan stabilisasi aktif saat bergerak.</string>
 </resources>

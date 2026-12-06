@@ -32,6 +32,7 @@ import androidx.camera.core.Camera
 import androidx.camera.core.CameraEffect
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.DynamicRange
 import androidx.camera.core.ExperimentalSessionConfig
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
@@ -67,13 +68,16 @@ import com.example.lut.LutProcessor
 import com.example.lut.LutRepository
 import com.example.lut.LutSurfaceProcessor
 import com.example.media.LivePhotoEngine
+import com.example.media.LosslessStillSaver
 import com.example.media.MediaRepository
 import com.example.media.WatermarkRenderConfig
 import com.example.settings.AspectRatioOption
 import com.example.settings.CameraMode
 import com.example.settings.EisMode
 import com.example.settings.FlashModeOption
+import com.example.settings.PhotoFormat
 import com.example.settings.SmoothSettingsState
+import com.example.settings.VideoResolutionOption
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -86,6 +90,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -131,6 +137,7 @@ class CameraController @Inject constructor(
   private val panoStitcher: PanoStitcher,
   private val mediaRepository: MediaRepository,
   private val lutRepository: LutRepository,
+  private val motionAnalyzer: MotionAnalyzer,
 ) {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private val analysisExecutor = Executors.newSingleThreadExecutor { r ->
@@ -195,7 +202,36 @@ class CameraController @Inject constructor(
   private val _videoLutNotice = MutableStateFlow<String?>(null)
   val videoLutNotice: StateFlow<String?> = _videoLutNotice.asStateFlow()
 
+  private val _stabilizationPlan = MutableStateFlow(
+    StabilizationPlan(
+      kind = StabilizationKind.NONE,
+      usePreviewStabilization = false,
+      useVideoStabilization = false,
+      useOis = false,
+      useSoftwareGyroCrop = false,
+      resolvedResolution = VideoResolutionOption.FHD_1080P,
+      resolvedFps = 30,
+      targetVideoBitrateBps = 18_000_000,
+      pillLabel = null,
+    ),
+  )
+  val stabilizationPlan: StateFlow<StabilizationPlan> = _stabilizationPlan.asStateFlow()
+
+  private val _activeExtensionBadge = MutableStateFlow<String?>(null)
+  val activeExtensionBadge: StateFlow<String?> = _activeExtensionBadge.asStateFlow()
+
+  private val _isNightCaptureActive = MutableStateFlow(false)
+  val isNightCaptureActive: StateFlow<Boolean> = _isNightCaptureActive.asStateFlow()
+
+  private val _isSteadyWaitActive = MutableStateFlow(false)
+  val isSteadyWaitActive: StateFlow<Boolean> = _isSteadyWaitActive.asStateFlow()
+
+  private val _qualityNotice = MutableStateFlow<String?>(null)
+  val qualityNotice: StateFlow<String?> = _qualityNotice.asStateFlow()
+
   private var lutSurfaceProcessor: LutSurfaceProcessor? = null
+  private var softwareStabProcessor: SoftwareStabProcessor? = null
+  private var softwareStabDisabledByPerf = false
   private var activeLutData: LutData? = null
   private var activeLutIntensity: Int = 100
   private var compareOriginalActive: Boolean = false
@@ -204,6 +240,59 @@ class CameraController @Inject constructor(
   private var notifiedVideoLutDisabledOnce: Boolean = false
   private var cachedVideoQualitiesByCam = mutableMapOf<String, Pair<Int, List<Quality>>>()
   private val bindMutex = Mutex()
+
+  @Volatile
+  private var latestAfState: Int = CaptureResult.CONTROL_AF_STATE_INACTIVE
+
+  @Volatile
+  private var isLowLightScene: Boolean = false
+
+  @Volatile
+  private var isHighContrastScene: Boolean = false
+
+  private var lastAutoRebindMs: Long = 0L
+
+  init {
+    scope.launch {
+      motionAnalyzer.stats
+        .map { it.level }
+        .distinctUntilChanged()
+        .collect { newLevel ->
+          if (!hasBoundOnce || _isRecording.value) return@collect
+          val isVideo = lastBoundMode == CameraMode.VIDEO || lastBoundMode == CameraMode.CINEMATIC
+          if (!isVideo || lastBoundSettings.eisMode != EisMode.AUTO) return@collect
+          val now = System.currentTimeMillis()
+          if (now - lastAutoRebindMs < 1500L) return@collect
+
+          val currentPlan = _stabilizationPlan.value
+          val probePreview = computeStabilizationPlan(
+            mode = lastBoundMode,
+            settings = lastBoundSettings,
+            baseCaps = _capabilities.value,
+            motionLevel = newLevel,
+            availableQualities = cachedVideoQualitiesByCam.values.firstOrNull()?.second ?: listOf(Quality.FHD, Quality.HD),
+            wantsLutEffect = activeLutData != null,
+          )
+          if (probePreview.kind != currentPlan.kind) {
+            val lo = lifecycleOwnerRef
+            val pv = previewViewRef
+            if (lo != null && pv != null) {
+              lastAutoRebindMs = now
+              bindCamera(
+                lifecycleOwner = lo,
+                previewView = pv,
+                lensFacing = currentLensFacing,
+                mode = lastBoundMode,
+                settings = lastBoundSettings,
+                flashMode = lastBoundFlash,
+                proControls = lastBoundPro,
+                forcePhysicalUltraWide = usingPhysicalUltraWide,
+              )
+            }
+          }
+        }
+    }
+  }
 
   private val screenFlashHandler = object : ImageCapture.ScreenFlash {
     override fun apply(
@@ -239,6 +328,10 @@ class CameraController @Inject constructor(
 
   fun clearVideoLutNotice() {
     _videoLutNotice.value = null
+  }
+
+  fun clearQualityNotice() {
+    _qualityNotice.value = null
   }
 
   fun updateLutRenderState(
@@ -277,16 +370,34 @@ class CameraController @Inject constructor(
     }
   }
 
+  private var glesEffectUnavailable: Boolean = false
+
   private fun ensureLutProcessor(): LutSurfaceProcessor {
     val existing = lutSurfaceProcessor
     if (existing != null && existing.isAvailable) return existing
     existing?.release()
     val created = LutSurfaceProcessor {
       scope.launch {
+        glesEffectUnavailable = true
         _lutPreviewMode.value = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
           LutPreviewMode.AGSL_FALLBACK
         } else {
           LutPreviewMode.CPU_APPROX_FALLBACK
+        }
+        val lo = lifecycleOwnerRef
+        val pv = previewViewRef
+        if (hasBoundOnce && activeLutData != null && lo != null && pv != null) {
+          releaseLutProcessor()
+          bindCamera(
+            lifecycleOwner = lo,
+            previewView = pv,
+            lensFacing = currentLensFacing,
+            mode = lastBoundMode,
+            settings = lastBoundSettings,
+            flashMode = lastBoundFlash,
+            proControls = lastBoundPro,
+            forcePhysicalUltraWide = usingPhysicalUltraWide,
+          )
         }
       }
     }
@@ -298,6 +409,11 @@ class CameraController @Inject constructor(
   private fun releaseLutProcessor() {
     lutSurfaceProcessor?.release()
     lutSurfaceProcessor = null
+  }
+
+  private fun releaseSoftwareStabProcessor() {
+    softwareStabProcessor?.release()
+    softwareStabProcessor = null
   }
 
   fun releaseBuffersOnPause() {
@@ -324,6 +440,7 @@ class CameraController @Inject constructor(
     stopRecordingIfActive()
     releaseBuffersOnPause()
     runCatching { previewUseCase?.surfaceProvider = null }
+    runCatching { cameraProvider?.unbindAll() }
     previewUseCase = null
     imageCaptureUseCase = null
     imageAnalysisUseCase = null
@@ -331,8 +448,8 @@ class CameraController @Inject constructor(
     activeCamera = null
     effectAppliedToImageCapture = false
     effectAppliedToVideoCapture = false
-    runCatching { cameraProvider?.unbindAll() }
     releaseLutProcessor()
+    releaseSoftwareStabProcessor()
   }
 
   suspend fun bindCamera(
@@ -345,6 +462,7 @@ class CameraController @Inject constructor(
     proControls: ProControlsState,
     forcePhysicalUltraWide: Boolean = false,
   ) = bindMutex.withLock {
+    _cameraError.value = null
     zoomAnimator?.cancel()
     zoomAnimator = null
     lastSentCameraZoom = -1f
@@ -386,16 +504,28 @@ class CameraController @Inject constructor(
       val selector = buildCameraSelector(lensFacing, baseCaps, forcePhysicalUltraWide)
       val supportsBokeh = extensionsManager?.isExtensionAvailable(selector, ExtensionMode.BOKEH) == true
       val supportsHdr = extensionsManager?.isExtensionAvailable(selector, ExtensionMode.HDR) == true
+      val supportsNight = extensionsManager?.isExtensionAvailable(selector, ExtensionMode.NIGHT) == true
+      val supportsAutoExt = extensionsManager?.isExtensionAvailable(selector, ExtensionMode.AUTO) == true
 
-      val effectiveSelector = when {
-        mode == CameraMode.POTRET && supportsBokeh && !forcePhysicalUltraWide -> {
-          extensionsManager?.getExtensionEnabledCameraSelector(selector, ExtensionMode.BOKEH) ?: selector
-        }
-        mode == CameraMode.FOTO && settings.hdrEnabled && supportsHdr && !proControls.enabled &&
-          flashMode == FlashModeOption.OFF -> {
-          extensionsManager?.getExtensionEnabledCameraSelector(selector, ExtensionMode.HDR) ?: selector
-        }
-        else -> selector
+      val extDecision = PhotoQualityConfig.resolveExtensionMode(
+        mode = mode,
+        settings = settings,
+        flashMode = flashMode,
+        proEnabled = proControls.enabled,
+        forcePhysicalUltraWide = forcePhysicalUltraWide,
+        isLowLight = isLowLightScene,
+        isHighContrastHdr = isHighContrastScene || settings.hdrEnabled,
+        supportsBokeh = supportsBokeh,
+        supportsNight = supportsNight,
+        supportsHdr = supportsHdr,
+        supportsAuto = supportsAutoExt,
+      )
+      _activeExtensionBadge.value = extDecision.badgeLabel
+
+      val effectiveSelector = if (extDecision.extensionMode != ExtensionMode.NONE) {
+        extensionsManager?.getExtensionEnabledCameraSelector(selector, extDecision.extensionMode) ?: selector
+      } else {
+        selector
       }
 
       val usingExtension = effectiveSelector !== selector
@@ -412,21 +542,23 @@ class CameraController @Inject constructor(
       activeLutData = resolvedLut
       val wantsLutEffect = resolvedLut != null
 
-      val processor = if (wantsLutEffect && !usingExtension) {
+      val processor = if (wantsLutEffect && !usingExtension && !glesEffectUnavailable) {
         ensureLutProcessor()
       } else {
         releaseLutProcessor()
         null
       }
-      val canUseGlesEffect = processor != null && processor.isAvailable && !usingExtension
+      val canUseGlesEffect = processor != null && processor.isAvailable && !usingExtension && !glesEffectUnavailable
 
-      val desiredImplMode = when {
-        !wantsLutEffect -> PreviewView.ImplementationMode.PERFORMANCE
-        canUseGlesEffect -> PreviewView.ImplementationMode.PERFORMANCE
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> PreviewView.ImplementationMode.COMPATIBLE
-        else -> PreviewView.ImplementationMode.PERFORMANCE
+      val needsAgslSurface = wantsLutEffect && !canUseGlesEffect && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+      val desiredImplMode = if (needsAgslSurface) {
+        PreviewView.ImplementationMode.COMPATIBLE
+      } else {
+        PreviewView.ImplementationMode.PERFORMANCE
       }
       if (previewView.implementationMode != desiredImplMode) {
+        runCatching { previewUseCase?.surfaceProvider = null }
+        runCatching { cameraProvider?.unbindAll() }
         previewView.implementationMode = desiredImplMode
       }
 
@@ -435,30 +567,18 @@ class CameraController @Inject constructor(
         AspectRatioOption.RATIO_16_9 -> AspectRatio.RATIO_16_9
         else -> AspectRatio.RATIO_4_3
       }
-      val resolutionSelector = ResolutionSelector.Builder()
+      val resolutionBuilder = ResolutionSelector.Builder()
         .setAspectRatioStrategy(AspectRatioStrategy(aspectRatioInt, AspectRatioStrategy.FALLBACK_RULE_AUTO))
         .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
-        .build()
+      if (settings.maxResolutionEnabled) {
+        resolutionBuilder.setAllowedResolutionMode(ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE)
+      }
+      val resolutionSelector = resolutionBuilder.build()
 
       val viewPort = ViewPort.Builder(
         computeViewPortRational(settings.aspectRatio, displayRotation),
         displayRotation,
       ).setScaleType(ViewPort.FILL_CENTER).build()
-
-      val previewBuilder = Preview.Builder()
-        .setResolutionSelector(resolutionSelector)
-        .setTargetRotation(displayRotation)
-
-      applyPreviewCamera2Interop(
-        builder = previewBuilder,
-        baseCaps = baseCaps,
-        mode = mode,
-        settings = settings,
-        isUltraWideZoom = forcePhysicalUltraWide || _currentZoom.value <= 0.85f,
-      )
-      val preview = previewBuilder.build().apply {
-        surfaceProvider = previewView.surfaceProvider
-      }
 
       val isVideoOrCinematic = mode == CameraMode.VIDEO || mode == CameraMode.CINEMATIC
       val isHighSpeed = isVideoOrCinematic && settings.targetFps >= 120 && baseCaps.supportedHighSpeedFps.isNotEmpty()
@@ -477,8 +597,7 @@ class CameraController @Inject constructor(
         }
         val cacheKey = probeCamId ?: "default"
         val (capSource, preferredOrder) = cachedVideoQualitiesByCam[cacheKey] ?: run {
-          val hasValidProfiles = capabilitiesInspector.hasHighResCamcorderProfile(probeCamId) ||
-            capabilitiesInspector.hasAnyCamcorderProfile(probeCamId)
+          val hasValidProfiles = capabilitiesInspector.hasHighResCamcorderProfile(probeCamId)
           val initialSource = if (hasValidProfiles) {
             Recorder.VIDEO_CAPABILITIES_SOURCE_CAMCORDER_PROFILE
           } else {
@@ -486,10 +605,8 @@ class CameraController @Inject constructor(
           }
           val qualities = if (hasValidProfiles && probeInfo != null) {
             val caps = runCatching { Recorder.getVideoCapabilities(probeInfo, initialSource) }.getOrNull()
-            caps?.getSupportedQualities(androidx.camera.core.DynamicRange.SDR).orEmpty()
+            caps?.getSupportedQualities(DynamicRange.SDR).orEmpty()
           } else if (baseCaps.supportsVideoRecording && capabilitiesInspector.hasVideoCodecSupport()) {
-            // Avoid redundant CapabilitiesByQuality probes when EncoderProfiles are absent;
-            // Recorder with CODEC_CAPABILITIES synthesizes SDR qualities from MediaCodecList.
             listOf(Quality.FHD, Quality.HD, Quality.SD)
           } else {
             emptyList()
@@ -510,18 +627,68 @@ class CameraController @Inject constructor(
           resolved
         }
 
+        val enrichedProbeCaps = if (probeInfo != null) {
+          capabilitiesInspector.enrichWithCameraXInfo(
+            base = baseCaps,
+            cameraInfo = probeInfo,
+            supportsBokehExt = supportsBokeh,
+            supportsHdrExt = supportsHdr,
+            supportsNightExt = supportsNight,
+            supportsAutoExt = supportsAutoExt,
+            ultraWideMode = settings.ultraWideMode,
+          )
+        } else {
+          baseCaps
+        }
+
+        val plan = computeStabilizationPlan(
+          mode = mode,
+          settings = settings,
+          baseCaps = enrichedProbeCaps,
+          motionLevel = motionAnalyzer.stats.value.level,
+          availableQualities = preferredOrder,
+          wantsLutEffect = wantsLutEffect,
+        )
+        _stabilizationPlan.value = plan
+        plan.switchNotice?.let { _qualityNotice.value = it }
+
+        val previewBuilder = Preview.Builder()
+          .setResolutionSelector(resolutionSelector)
+          .setTargetRotation(displayRotation)
+        if (plan.usePreviewStabilization) {
+          runCatching { previewBuilder.setPreviewStabilizationEnabled(true) }
+        }
+        applyPreviewCamera2Interop(
+          builder = previewBuilder,
+          baseCaps = enrichedProbeCaps,
+          mode = mode,
+          settings = settings,
+          plan = plan,
+          isUltraWideZoom = forcePhysicalUltraWide || _currentZoom.value <= 0.85f,
+        )
+        val preview = previewBuilder.build().apply {
+          surfaceProvider = previewView.surfaceProvider
+        }
+
+        // Siapkan fallback GL software stabilizer bila perangkat tidak punya EIS/OIS dan tidak sedang memakai LUT GL
+        val swProcessor = if (plan.useSoftwareGyroCrop && !canUseGlesEffect && !softwareStabDisabledByPerf) {
+          softwareStabProcessor ?: SoftwareStabProcessor(motionAnalyzer) {
+            softwareStabDisabledByPerf = true
+            _qualityNotice.value = "Stabilisasi software dinonaktifkan untuk menjaga kelancaran frame"
+          }.also { softwareStabProcessor = it }
+        } else {
+          releaseSoftwareStabProcessor()
+          null
+        }
+
         if (preferredOrder.isEmpty()) {
           val analysis = buildAnalysisUseCase(settings, displayRotation)
-          val group = UseCaseGroup.Builder()
-            .setViewPort(viewPort)
-            .addUseCase(preview)
-            .addUseCase(analysis)
-            .apply {
-              if (canUseGlesEffect && processor != null) {
-                addEffect(processor.createCameraEffect(CameraEffect.PREVIEW))
-              }
-            }
-            .build()
+          val group = buildUseCaseGroupSafely(
+            viewPort = viewPort,
+            useCases = listOf(preview, analysis),
+            processor = if (canUseGlesEffect) processor else null,
+            targets = CameraEffect.PREVIEW,
+          )
           activeCamera = bindGroupWithEffectFallback(
             provider = provider,
             lifecycleOwner = lifecycleOwner,
@@ -541,28 +708,33 @@ class CameraController @Inject constructor(
           imageCaptureUseCase = null
           _cameraError.value = "Perangkat/emulator ini tidak menyediakan profil encoder video."
         } else {
-          val fallbackQuality = if (settings.targetFps >= 60 && Quality.HD in preferredOrder) {
+          val qualityOrder = StabilizationPlanner.selectQualityOrder(plan.resolvedResolution, preferredOrder)
+          val fallbackQuality = if (plan.resolvedFps >= 60 && Quality.HD in qualityOrder) {
             Quality.HD
           } else {
-            preferredOrder.last()
+            qualityOrder.last()
           }
           val qualitySelector = QualitySelector.fromOrderedList(
-            preferredOrder,
+            qualityOrder,
             FallbackStrategy.lowerQualityOrHigherThan(fallbackQuality),
           )
 
           val recorder = Recorder.Builder()
             .setVideoCapabilitiesSource(capSource)
             .setQualitySelector(qualitySelector)
+            .setTargetVideoEncodingBitRate(plan.targetVideoBitrateBps)
             .build()
 
           val videoBuilder = VideoCapture.Builder(recorder)
             .setTargetRotation(displayRotation)
-          if (settings.eisMode != EisMode.OFF && baseCaps.supportsEis) {
-            videoBuilder.setVideoStabilizationEnabled(true)
+          if (plan.useVideoStabilization) {
+            runCatching { videoBuilder.setVideoStabilizationEnabled(true) }
           }
-          if (settings.targetFps in listOf(24, 30, 60)) {
-            videoBuilder.setTargetFrameRate(Range(settings.targetFps, settings.targetFps))
+          if (settings.hdr10VideoEnabled && enrichedProbeCaps.supportsHdr10Video && !wantsLutEffect && swProcessor == null) {
+            runCatching { videoBuilder.setDynamicRange(DynamicRange.HLG_10_BIT) }
+          }
+          if (plan.resolvedFps in listOf(24, 30, 60)) {
+            videoBuilder.setTargetFrameRate(Range(plan.resolvedFps, plan.resolvedFps))
           }
           val videoCapture = videoBuilder.build()
 
@@ -570,10 +742,11 @@ class CameraController @Inject constructor(
             capabilitiesInspector.hasAnyHighSpeedProfile(probeCamId)
           if (canCheckHighSpeed) {
             val highSpeedCaps = runCatching { Recorder.getHighSpeedVideoCapabilities(probeInfo!!) }.getOrNull()
-            val hsQualities = highSpeedCaps?.getSupportedQualities(androidx.camera.core.DynamicRange.SDR)
+            val hsQualities = highSpeedCaps?.getSupportedQualities(DynamicRange.SDR)
             if (!hsQualities.isNullOrEmpty()) {
               val hsRecorder = Recorder.Builder()
                 .setQualitySelector(QualitySelector.from(hsQualities.first()))
+                .setTargetVideoEncodingBitRate(75_000_000)
                 .build()
               val hsVideo = VideoCapture.withOutput(hsRecorder)
               val hsBuilder = HighSpeedVideoSessionConfig.Builder(hsVideo)
@@ -593,17 +766,13 @@ class CameraController @Inject constructor(
               maybeNotifyVideoLutDisabled()
             } else {
               val analysis = buildAnalysisUseCase(settings, displayRotation)
-              val group = UseCaseGroup.Builder()
-                .setViewPort(viewPort)
-                .addUseCase(preview)
-                .addUseCase(videoCapture)
-                .addUseCase(analysis)
-                .apply {
-                  if (canUseGlesEffect && processor != null) {
-                    addEffect(processor.createCameraEffect(CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE))
-                  }
-                }
-                .build()
+              val group = buildUseCaseGroupSafely(
+                viewPort = viewPort,
+                useCases = listOf(preview, videoCapture, analysis),
+                processor = if (canUseGlesEffect) processor else null,
+                softwareStabProcessor = swProcessor,
+                targets = CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE,
+              )
               activeCamera = bindGroupWithEffectFallback(
                 provider = provider,
                 lifecycleOwner = lifecycleOwner,
@@ -623,17 +792,13 @@ class CameraController @Inject constructor(
             }
           } else {
             val analysis = buildAnalysisUseCase(settings, displayRotation)
-            val group = UseCaseGroup.Builder()
-              .setViewPort(viewPort)
-              .addUseCase(preview)
-              .addUseCase(videoCapture)
-              .addUseCase(analysis)
-              .apply {
-                if (canUseGlesEffect && processor != null) {
-                  addEffect(processor.createCameraEffect(CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE))
-                }
-              }
-              .build()
+            val group = buildUseCaseGroupSafely(
+              viewPort = viewPort,
+              useCases = listOf(preview, videoCapture, analysis),
+              processor = if (canUseGlesEffect) processor else null,
+              softwareStabProcessor = swProcessor,
+              targets = CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE,
+            )
             activeCamera = bindGroupWithEffectFallback(
               provider = provider,
               lifecycleOwner = lifecycleOwner,
@@ -653,15 +818,67 @@ class CameraController @Inject constructor(
           }
           imageCaptureUseCase = null
         }
+        previewUseCase = preview
       } else {
-        val icBuilder = ImageCapture.Builder()
-          .setCaptureMode(
-            if (settings.livePhotoEnabled && mode == CameraMode.FOTO) {
-              ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-            } else {
-              ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
-            },
+        releaseSoftwareStabProcessor()
+        val photoPlan = computeStabilizationPlan(
+          mode = mode,
+          settings = settings,
+          baseCaps = baseCaps,
+          motionLevel = motionAnalyzer.stats.value.level,
+          availableQualities = emptyList(),
+          wantsLutEffect = wantsLutEffect,
+        )
+        _stabilizationPlan.value = photoPlan
+
+        val previewBuilder = Preview.Builder()
+          .setResolutionSelector(resolutionSelector)
+          .setTargetRotation(displayRotation)
+        applyPreviewCamera2Interop(
+          builder = previewBuilder,
+          baseCaps = baseCaps,
+          mode = mode,
+          settings = settings,
+          plan = photoPlan,
+          isUltraWideZoom = forcePhysicalUltraWide || _currentZoom.value <= 0.85f,
+        )
+        val preview = previewBuilder.build().apply {
+          surfaceProvider = previewView.surfaceProvider
+        }
+        previewUseCase = preview
+
+        val probeInfo = runCatching {
+          effectiveSelector.filter(provider.availableCameraInfos).firstOrNull()
+        }.getOrNull() ?: provider.availableCameraInfos.firstOrNull()
+
+        val photoCaps = if (probeInfo != null) {
+          capabilitiesInspector.enrichWithCameraXInfo(
+            base = baseCaps,
+            cameraInfo = probeInfo,
+            supportsBokehExt = supportsBokeh,
+            supportsHdrExt = supportsHdr,
+            supportsNightExt = supportsNight,
+            supportsAutoExt = supportsAutoExt,
+            ultraWideMode = settings.ultraWideMode,
           )
+        } else {
+          baseCaps
+        }
+
+        val effectiveLiveWanted = mode == CameraMode.FOTO && settings.livePhotoEnabled && !usingExtension
+        val captureMode = PhotoQualityConfig.resolveCaptureMode(
+          mode = mode,
+          livePhotoEnabled = effectiveLiveWanted,
+          capabilities = photoCaps,
+        )
+        val jpegQuality = LosslessStillSaver.resolveEffectiveJpegQuality(
+          preset = settings.photoQualityPreset,
+          format = settings.photoFormat,
+        )
+
+        val icBuilder = ImageCapture.Builder()
+          .setCaptureMode(captureMode)
+          .setJpegQuality(jpegQuality)
           .setResolutionSelector(resolutionSelector)
           .setTargetRotation(displayRotation)
           .setScreenFlash(screenFlashHandler)
@@ -673,19 +890,34 @@ class CameraController @Inject constructor(
             ),
           )
 
+        val resolvedOutFormat = PhotoQualityConfig.resolveOutputFormat(
+          format = settings.photoFormat,
+          capabilities = photoCaps,
+          usingCameraEffect = canUseGlesEffect || wantsLutEffect,
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+          resolvedOutFormat == ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR
+        ) {
+          runCatching { icBuilder.setOutputFormat(ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR) }
+        }
+
+        if (!usingExtension) {
+          PhotoQualityConfig.applyStillIspOptions(
+            builder = icBuilder,
+            capabilities = photoCaps,
+            mode = mode,
+            isUltraWideZoom = forcePhysicalUltraWide || _currentZoom.value <= 0.85f,
+          )
+        }
+
         val imageCapture = icBuilder.build()
         val analysis = buildAnalysisUseCase(settings, displayRotation)
-        val group = UseCaseGroup.Builder()
-          .setViewPort(viewPort)
-          .addUseCase(preview)
-          .addUseCase(imageCapture)
-          .addUseCase(analysis)
-          .apply {
-            if (canUseGlesEffect && processor != null) {
-              addEffect(processor.createCameraEffect(CameraEffect.PREVIEW or CameraEffect.IMAGE_CAPTURE))
-            }
-          }
-          .build()
+        val group = buildUseCaseGroupSafely(
+          viewPort = viewPort,
+          useCases = listOf(preview, imageCapture, analysis),
+          processor = if (canUseGlesEffect) processor else null,
+          targets = CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE or CameraEffect.IMAGE_CAPTURE,
+        )
 
         activeCamera = bindGroupWithEffectFallback(
           provider = provider,
@@ -707,10 +939,9 @@ class CameraController @Inject constructor(
         videoCaptureUseCase = null
       }
 
-      previewUseCase = preview
       livePhotoEngine.setFrontCamera(lensFacing == CameraSelector.LENS_FACING_FRONT)
       livePhotoEngine.setEnabled(
-        isEnabled = mode == CameraMode.FOTO && settings.livePhotoEnabled,
+        isEnabled = mode == CameraMode.FOTO && settings.livePhotoEnabled && !usingExtension,
         withAudio = settings.liveAudioEnabled,
       )
 
@@ -720,6 +951,8 @@ class CameraController @Inject constructor(
           cameraInfo = cam.cameraInfo,
           supportsBokehExt = supportsBokeh,
           supportsHdrExt = supportsHdr,
+          supportsNightExt = supportsNight,
+          supportsAutoExt = supportsAutoExt,
           ultraWideMode = settings.ultraWideMode,
         )
         _capabilities.value = enriched
@@ -747,6 +980,68 @@ class CameraController @Inject constructor(
     }
   }
 
+  private fun computeStabilizationPlan(
+    mode: CameraMode,
+    settings: SmoothSettingsState,
+    baseCaps: CameraHardwareCapabilities,
+    motionLevel: MotionLevel,
+    availableQualities: List<Quality>,
+    wantsLutEffect: Boolean,
+  ): StabilizationPlan {
+    return StabilizationPlanner.plan(
+      StabilizationInput(
+        mode = mode,
+        requestedEisMode = settings.eisMode,
+        motionLevel = motionLevel,
+        isRecordingLocked = _isRecording.value,
+        previousPlan = _stabilizationPlan.value,
+        requestedResolution = settings.videoResolution,
+        requestedFps = settings.targetFps,
+        videoPriority = settings.videoPriority,
+        isLowLight = isLowLightScene,
+        hasGyroSensor = motionAnalyzer.hasGyroscope,
+        softwareStabEnabled = settings.softwareStabEnabled && !softwareStabDisabledByPerf,
+        supportsEis = baseCaps.supportsEis,
+        supportsPreviewStabilization = baseCaps.supportsPreviewStabilization,
+        supportsVideoStabilizationApi = baseCaps.supportsVideoStabilizationApi,
+        supportsOis = baseCaps.supportsOis,
+        supports4k30 = baseCaps.supports4k30,
+        supports4k60 = baseCaps.supports4k60,
+        supports1080p60 = baseCaps.supports1080p60,
+        availableVideoQualities = availableQualities,
+        usingLutEffect = wantsLutEffect,
+        useHevc = settings.saveSpaceHevcEnabled && baseCaps.supportsHevcVideo,
+      ),
+    )
+  }
+
+  private fun buildUseCaseGroupSafely(
+    viewPort: ViewPort,
+    useCases: List<androidx.camera.core.UseCase>,
+    processor: LutSurfaceProcessor?,
+    targets: Int,
+    softwareStabProcessor: SoftwareStabProcessor? = null,
+  ): UseCaseGroup {
+    val effect = when {
+      processor != null -> {
+        runCatching { processor.createCameraEffect(targets) }
+          .recoverCatching { processor.createCameraEffect(CameraEffect.PREVIEW) }
+          .getOrNull()
+      }
+      softwareStabProcessor != null -> {
+        runCatching { softwareStabProcessor.createCameraEffect(targets) }.getOrNull()
+      }
+      else -> null
+    }
+    return UseCaseGroup.Builder()
+      .setViewPort(viewPort)
+      .apply {
+        useCases.forEach { addUseCase(it) }
+        if (effect != null) addEffect(effect)
+      }
+      .build()
+  }
+
   private fun bindGroupWithEffectFallback(
     provider: ProcessCameraProvider,
     lifecycleOwner: LifecycleOwner,
@@ -767,31 +1062,41 @@ class CameraController @Inject constructor(
         provider.bindToLifecycle(lifecycleOwner, selector, primaryGroup)
       }
       if (primaryResult.isSuccess) {
+        val effectTargets = primaryGroup.effects.firstOrNull()?.targets ?: 0
         _lutPreviewMode.value = LutPreviewMode.GLES_CAMERA_EFFECT
-        effectAppliedToImageCapture = hasImageCapture
-        effectAppliedToVideoCapture = isVideoMode
+        effectAppliedToImageCapture = hasImageCapture && (effectTargets and CameraEffect.IMAGE_CAPTURE) != 0
+        effectAppliedToVideoCapture = isVideoMode && (effectTargets and CameraEffect.VIDEO_CAPTURE) != 0
+        if (isVideoMode && !effectAppliedToVideoCapture) {
+          maybeNotifyVideoLutDisabled()
+        }
         return primaryResult.getOrThrow()
       }
 
-      // Some HALs disallow IMAGE_CAPTURE SurfaceProcessor; retry with PREVIEW only
-      if (hasImageCapture) {
-        provider.unbindAll()
-        val previewOnlyGroup = UseCaseGroup.Builder()
-          .setViewPort(viewPort)
-          .apply { useCases.forEach { addUseCase(it) } }
-          .addEffect(processor.createCameraEffect(CameraEffect.PREVIEW))
-          .build()
-        val previewResult = runCatching {
-          provider.bindToLifecycle(lifecycleOwner, selector, previewOnlyGroup)
-        }
-        if (previewResult.isSuccess) {
-          _lutPreviewMode.value = LutPreviewMode.GLES_CAMERA_EFFECT
-          effectAppliedToImageCapture = false
-          effectAppliedToVideoCapture = false
-          return previewResult.getOrThrow()
+      // Some HALs disallow IMAGE_CAPTURE / VIDEO_CAPTURE SurfaceProcessor; retry with PREVIEW only
+      if (hasImageCapture || isVideoMode) {
+        runCatching { provider.unbindAll() }
+        val previewOnlyEffect = runCatching { processor.createCameraEffect(CameraEffect.PREVIEW) }.getOrNull()
+        if (previewOnlyEffect != null) {
+          val previewOnlyGroup = UseCaseGroup.Builder()
+            .setViewPort(viewPort)
+            .apply { useCases.forEach { addUseCase(it) } }
+            .addEffect(previewOnlyEffect)
+            .build()
+          val previewResult = runCatching {
+            provider.bindToLifecycle(lifecycleOwner, selector, previewOnlyGroup)
+          }
+          if (previewResult.isSuccess) {
+            _lutPreviewMode.value = LutPreviewMode.GLES_CAMERA_EFFECT
+            effectAppliedToImageCapture = false
+            effectAppliedToVideoCapture = false
+            if (isVideoMode) {
+              maybeNotifyVideoLutDisabled()
+            }
+            return previewResult.getOrThrow()
+          }
         }
       }
-      provider.unbindAll()
+      runCatching { provider.unbindAll() }
       releaseLutProcessor()
     }
 
@@ -800,6 +1105,7 @@ class CameraController @Inject constructor(
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
         previewView.implementationMode != PreviewView.ImplementationMode.COMPATIBLE
       ) {
+        runCatching { preview.surfaceProvider = null }
         previewView.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         preview.surfaceProvider = previewView.surfaceProvider
       }
@@ -820,7 +1126,23 @@ class CameraController @Inject constructor(
       .setViewPort(viewPort)
       .apply { useCases.forEach { addUseCase(it) } }
       .build()
-    return provider.bindToLifecycle(lifecycleOwner, selector, plainGroup)
+    val plainAttempt = runCatching {
+      provider.bindToLifecycle(lifecycleOwner, selector, plainGroup)
+    }
+    if (plainAttempt.isSuccess) {
+      return plainAttempt.getOrThrow()
+    }
+
+    // Last-resort recovery: retry plain binding cleanly
+    runCatching { provider.unbindAll() }
+    if (wantsLutEffect) {
+      _lutPreviewMode.value = LutPreviewMode.CPU_APPROX_FALLBACK
+    }
+    val retryGroup = UseCaseGroup.Builder()
+      .setViewPort(viewPort)
+      .apply { useCases.forEach { addUseCase(it) } }
+      .build()
+    return provider.bindToLifecycle(lifecycleOwner, selector, retryGroup)
   }
 
   private fun maybeNotifyVideoLutDisabled() {
@@ -855,47 +1177,59 @@ class CameraController @Inject constructor(
     baseCaps: CameraHardwareCapabilities,
     mode: CameraMode,
     settings: SmoothSettingsState,
+    plan: StabilizationPlan,
     isUltraWideZoom: Boolean,
   ) {
     val ext = Camera2Interop.Extender(builder)
+    val isVideo = mode == CameraMode.VIDEO || mode == CameraMode.CINEMATIC
 
-    // EIS + Preview Stabilization + OIS
-    val wantEis = settings.eisMode != EisMode.OFF || mode == CameraMode.CINEMATIC
-    if (wantEis) {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && baseCaps.supportsPreviewStabilization) {
-        ext.setCaptureRequestOption(
-          CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-          CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION,
-        )
-      } else if (baseCaps.supportsEis) {
-        ext.setCaptureRequestOption(
-          CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-          CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON,
-        )
-      }
-      if (baseCaps.supportsOis) {
-        ext.setCaptureRequestOption(
-          CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-          CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON,
-        )
-      }
-    } else {
+    // Hanya terapkan OIS optik (tidak konflik dengan Preview/Video stabilization CameraX)
+    if (plan.useOis && baseCaps.supportsOis) {
+      ext.setCaptureRequestOption(
+        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+        CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON,
+      )
+    }
+
+    // Jika EIS resmi tidak didukung via Preview.Builder.setPreviewStabilizationEnabled (API < 33),
+    // fallback ke CaptureRequest video stabilization hanya di mode Video & bila diminta
+    if (isVideo && !plan.usePreviewStabilization && plan.useVideoStabilization && baseCaps.supportsEis) {
+      ext.setCaptureRequestOption(
+        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+        CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON,
+      )
+    } else if (!isVideo && baseCaps.supportsEis) {
+      // Pastikan mode Foto bebas crop EIS
       ext.setCaptureRequestOption(
         CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
         CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
       )
     }
 
-    // High-quality lens distortion correction on Ultra-Wide 0.6x
+    if (isVideo) {
+      val (aeRange, warnLowLight60) = PhotoQualityConfig.selectAdaptiveVideoAeFpsRange(
+        targetFps = plan.resolvedFps,
+        isLowLight = isLowLightScene,
+        availableRanges = baseCaps.supportedAeFpsRanges,
+      )
+      if (aeRange != null) {
+        ext.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, aeRange)
+      }
+      if (warnLowLight60) {
+        _qualityNotice.value = "Cahaya redup di ${plan.resolvedFps} fps — pertimbangkan 30 fps"
+      }
+    }
+
+    // Koreksi distorsi lensa berkualitas tinggi (terutama pada 0.5x / 0.6x Ultra-Wide)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && baseCaps.supportsDistortionCorrection) {
       ext.setCaptureRequestOption(
         CaptureRequest.DISTORTION_CORRECTION_MODE,
-        if (isUltraWideZoom) CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY
+        if (isUltraWideZoom || !isVideo) CameraMetadata.DISTORTION_CORRECTION_MODE_HIGH_QUALITY
         else CameraMetadata.DISTORTION_CORRECTION_MODE_FAST,
       )
     }
 
-    // Track focus distance for automatic Macro detection on ultra-wide
+    // Pantau AF state, jarak fokus (Makro), serta ISO/Eksposur untuk deteksi cahaya redup
     ext.setSessionCaptureCallback(
       object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(
@@ -903,11 +1237,18 @@ class CameraController @Inject constructor(
           request: CaptureRequest,
           result: TotalCaptureResult,
         ) {
+          latestAfState = result.get(CaptureResult.CONTROL_AF_STATE) ?: CaptureResult.CONTROL_AF_STATE_INACTIVE
           val dist = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f
           lastFocusDiopters = dist
           val isMacro = _currentZoom.value <= 0.85f && dist > 4.2f
           if (_macroActive.value != isMacro) {
             _macroActive.value = isMacro
+          }
+          val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+          val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+          if (iso != null && expNs != null) {
+            val isDarkNow = iso >= 1000 && expNs >= 25_000_000L
+            isLowLightScene = isDarkNow
           }
         }
       },
@@ -954,12 +1295,17 @@ class CameraController @Inject constructor(
     analysis.setAnalyzer(analysisExecutor) { image ->
       try {
         livePhotoEngine.offerFrame(image)
-        if (settings.showHistogram) {
-          val now = System.currentTimeMillis()
-          if (now - lastHistogramSampleMs > 120L) {
-            lastHistogramSampleMs = now
-            _histogramBins.value = computeLumaHistogram(image)
+        val now = System.currentTimeMillis()
+        if (now - lastHistogramSampleMs > 160L) {
+          lastHistogramSampleMs = now
+          val bins = computeLumaHistogram(image)
+          if (settings.showHistogram) {
+            _histogramBins.value = bins
           }
+          // Deteksi kontras tinggi (banyak bayangan gelap & highlight terang bersamaan)
+          val shadowRatio = bins.take(4).sum()
+          val highlightRatio = bins.takeLast(4).sum()
+          isHighContrastScene = shadowRatio > 0.45f && highlightRatio > 0.35f
         }
       } finally {
         image.close()
@@ -1227,8 +1573,10 @@ class CameraController @Inject constructor(
   }
 
   private data class CapturedStillResult(
-    val bitmap: Bitmap,
+    val bitmap: Bitmap?,
     val rawJpegBytes: ByteArray,
+    val rotationDegrees: Int,
+    val isRawPassthrough: Boolean,
   )
 
   sealed class CapturePhotoOutcome {
@@ -1238,9 +1586,28 @@ class CameraController @Inject constructor(
     data class Failed(val reason: String) : CapturePhotoOutcome()
   }
 
+  private suspend fun waitForAfConvergenceIfScanning(maxWaitMs: Long = 220L) {
+    if (latestAfState != CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN &&
+      latestAfState != CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
+    ) {
+      return
+    }
+    val startMs = System.currentTimeMillis()
+    while (System.currentTimeMillis() - startMs < maxWaitMs) {
+      if (latestAfState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+        latestAfState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED ||
+        latestAfState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+      ) {
+        break
+      }
+      delay(20L)
+    }
+  }
+
   suspend fun capturePhoto(
     mode: CameraMode,
     settings: SmoothSettingsState,
+    bypassHoldStill: Boolean = false,
   ): CapturePhotoOutcome {
     val ic = imageCaptureUseCase ?: return CapturePhotoOutcome.Failed("Kamera belum siap")
     if (!captureMutex.tryLock()) {
@@ -1255,18 +1622,51 @@ class CameraController @Inject constructor(
       val isFront = currentLensFacing == CameraSelector.LENS_FACING_FRONT
       val hasFlashUnit = activeCamera?.cameraInfo?.hasFlashUnit() ?: _capabilities.value.hasFlashUnit
       syncImageCaptureFlashMode(lastBoundFlash, hasFlashUnit)
+
+      // 1. Tahan Stabil cerdas (tunggu guncangan tangan mereda 150-220ms) & fokus konvergen
+      if (settings.smartHoldStillEnabled && !bypassHoldStill) {
+        if (!motionAnalyzer.stats.value.isSteadyForCapture) {
+          _isSteadyWaitActive.value = true
+          motionAnalyzer.waitForStableMoment(enabled = true, bypassWait = false, maxWaitMs = 220L)
+          _isSteadyWaitActive.value = false
+        }
+      }
+      if (lastBoundPro.manualFocusNorm == null) {
+        waitForAfConvergenceIfScanning(maxWaitMs = 200L)
+      }
+
+      if (_activeExtensionBadge.value == "Malam") {
+        _isNightCaptureActive.value = true
+      }
+
       val zoomLabel = com.example.ui.components.formatZoomLabel(_currentZoom.value)
       val watermark = WatermarkRenderConfig.fromSettings(settings, zoomLabel)
-      val wantLive = mode == CameraMode.FOTO && settings.livePhotoEnabled
+      val usingExt = _activeExtensionBadge.value != null
+      val wantLive = mode == CameraMode.FOTO && settings.livePhotoEnabled && !usingExt
 
       val snapshotLut = if (compareOriginalActive) null else {
         activeLutData ?: lutRepository.loadLutData(settings.selectedLutId)
       }
       val snapshotIntensity = settings.lutIntensity
       val cpuStillLut = if (effectAppliedToImageCapture) null else snapshotLut
+      val needsCpuLut = cpuStillLut != null && snapshotIntensity > 0
+      val needsWatermark = watermark.enabled
+      val needsSoftwareBokeh = mode == CameraMode.POTRET && !_capabilities.value.supportsBokehExtension
+      val effectiveQuality = LosslessStillSaver.resolveEffectiveJpegQuality(
+        preset = settings.photoQualityPreset,
+        format = settings.photoFormat,
+      )
+      val allowRawPassthrough = LosslessStillSaver.canUseRawJpegPassthrough(
+        format = settings.photoFormat,
+        needsCpuLut = needsCpuLut,
+        needsWatermark = needsWatermark,
+        needsSoftwareBokeh = needsSoftwareBokeh,
+        needsAspectCrop1x1 = false,
+        mirrorFrontPixels = isFront,
+        needsHalCropRect = false,
+      )
 
       if (wantLive) {
-        // Step 1: Capture pre-shutter ring snapshot BEFORE invoking takePicture
         val liveSession = livePhotoEngine.tryBeginCaptureSession()
         if (liveSession == null) {
           return CapturePhotoOutcome.BusyRejected
@@ -1274,10 +1674,14 @@ class CameraController @Inject constructor(
 
         _holdStillHint.value = settings.liveHoldStillHintEnabled
 
-        // Step 2: Execute takePicture AND 1.5s post-shutter frame collection in parallel
         val resultPair = coroutineScope {
           val stillDeferred = async(Dispatchers.IO) {
-            captureStillFromUseCase(ic, mirrorFront = isFront, targetAspect = settings.aspectRatio)
+            captureStillFromUseCase(
+              ic = ic,
+              mirrorFront = isFront,
+              targetAspect = settings.aspectRatio,
+              allowRawPassthrough = allowRawPassthrough,
+            )
           }
           val clipDeferred = async(Dispatchers.Default) {
             livePhotoEngine.awaitPostRollAndEncode(
@@ -1289,8 +1693,8 @@ class CameraController @Inject constructor(
 
           val still = stillDeferred.await()
           if (still != null) {
-            // Immediately show thumbnail in bottom-left preview while post-roll/encode finishes
-            val thumb = createInstantThumbnail(still.bitmap)
+            val thumb = still.bitmap?.let { createInstantThumbnail(it) }
+              ?: createInstantThumbnailFromBytes(still.rawJpegBytes)
             _livePreviewThumbnail.value = thumb
           }
           val encodedClip = clipDeferred.await()
@@ -1319,6 +1723,10 @@ class CameraController @Inject constructor(
               watermark = watermark,
               originalExifBytes = still.rawJpegBytes,
               saveSeparateClip = settings.saveSeparateLiveVideo,
+              rawPassthroughJpegBytes = if (still.isRawPassthrough) still.rawJpegBytes else null,
+              rotationDegrees = still.rotationDegrees,
+              mirrorFront = isFront,
+              jpegQuality = effectiveQuality,
             )
             if (motionUri != null) {
               CapturePhotoOutcome.MotionPhotoSaved(motionUri)
@@ -1326,15 +1734,25 @@ class CameraController @Inject constructor(
               CapturePhotoOutcome.Failed("Gagal menyimpan Motion Photo ke penyimpanan")
             }
           } else {
-            // Graceful fallback to a single standard JPEG if H.264 clip encoding failed
-            val fallbackUri = mediaRepository.saveStillPhoto(
-              bitmap = still.bitmap,
-              format = settings.photoFormat,
-              lutData = cpuStillLut,
-              lutIntensity = snapshotIntensity,
-              watermark = watermark,
-              originalExifBytes = still.rawJpegBytes,
-            )
+            val fallbackUri = if (still.isRawPassthrough) {
+              mediaRepository.saveRawStillPhoto(
+                rawJpegBytes = still.rawJpegBytes,
+                rotationDegrees = still.rotationDegrees,
+                mirrorFront = isFront,
+              )
+            } else {
+              still.bitmap?.let { bmp ->
+                mediaRepository.saveStillPhoto(
+                  bitmap = bmp,
+                  format = settings.photoFormat,
+                  lutData = cpuStillLut,
+                  lutIntensity = snapshotIntensity,
+                  watermark = watermark,
+                  originalExifBytes = still.rawJpegBytes,
+                  jpegQuality = effectiveQuality,
+                )
+              }
+            }
             if (fallbackUri != null) {
               CapturePhotoOutcome.StillSaved(
                 uri = fallbackUri,
@@ -1345,19 +1763,41 @@ class CameraController @Inject constructor(
             }
           }
         } finally {
-          still.bitmap.recycle()
+          still.bitmap?.recycle()
           livePhotoEngine.markSaving(false)
           _livePreviewThumbnail.value = null
         }
       } else {
-        val still = captureStillFromUseCase(ic, mirrorFront = isFront, targetAspect = settings.aspectRatio)
-          ?: return CapturePhotoOutcome.Failed("Gagal mengambil foto")
-        val processed = if (mode == CameraMode.POTRET && !_capabilities.value.supportsBokehExtension) {
-          portraitProcessor.applyPortraitBokeh(still.bitmap).also {
-            if (it !== still.bitmap) still.bitmap.recycle()
+        val still = captureStillFromUseCase(
+          ic = ic,
+          mirrorFront = isFront,
+          targetAspect = settings.aspectRatio,
+          allowRawPassthrough = allowRawPassthrough,
+        ) ?: return CapturePhotoOutcome.Failed("Gagal mengambil foto")
+
+        if (still.isRawPassthrough && !needsSoftwareBokeh) {
+          val rawUri = mediaRepository.saveRawStillPhoto(
+            rawJpegBytes = still.rawJpegBytes,
+            rotationDegrees = still.rotationDegrees,
+            mirrorFront = isFront,
+          )
+          return if (rawUri != null) {
+            CapturePhotoOutcome.StillSaved(rawUri)
+          } else {
+            CapturePhotoOutcome.Failed("Gagal menyimpan foto")
+          }
+        }
+
+        val srcBmp = still.bitmap
+          ?: LosslessStillSaver.decodeHighPrecisionBitmap(still.rawJpegBytes)
+          ?: return CapturePhotoOutcome.Failed("Gagal mendekode gambar")
+
+        val processed = if (needsSoftwareBokeh) {
+          portraitProcessor.applyPortraitBokeh(srcBmp).also {
+            if (it !== srcBmp) srcBmp.recycle()
           }
         } else {
-          still.bitmap
+          srcBmp
         }
         val uri = mediaRepository.saveStillPhoto(
           bitmap = processed,
@@ -1366,6 +1806,7 @@ class CameraController @Inject constructor(
           lutIntensity = snapshotIntensity,
           watermark = watermark,
           originalExifBytes = still.rawJpegBytes,
+          jpegQuality = effectiveQuality,
         )
         processed.recycle()
         return if (uri != null) {
@@ -1375,6 +1816,8 @@ class CameraController @Inject constructor(
         }
       }
     } finally {
+      _isNightCaptureActive.value = false
+      _isSteadyWaitActive.value = false
       _isScreenFlashActive.value = false
       _holdStillHint.value = false
       captureMutex.unlock()
@@ -1388,6 +1831,13 @@ class CameraController @Inject constructor(
       val w = (src.width * scale).toInt().coerceAtLeast(32)
       val h = (src.height * scale).toInt().coerceAtLeast(32)
       Bitmap.createScaledBitmap(src, w, h, true)
+    }.getOrNull()
+  }
+
+  private fun createInstantThumbnailFromBytes(jpegBytes: ByteArray): Bitmap? {
+    return runCatching {
+      val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
+      BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts)
     }.getOrNull()
   }
 
@@ -1407,26 +1857,32 @@ class CameraController @Inject constructor(
     val bitmaps = mutableListOf<Bitmap>()
     try {
       for (i in 0 until frameCount) {
-        val still = captureStillFromUseCase(ic, mirrorFront = isFront, targetAspect = settings.aspectRatio) ?: break
+        val still = captureStillFromUseCase(
+          ic = ic,
+          mirrorFront = isFront,
+          targetAspect = settings.aspectRatio,
+          allowRawPassthrough = false,
+        ) ?: break
+        val bmp = still.bitmap ?: continue
         val gradedFrame = if (!effectAppliedToImageCapture && snapshotLut != null && snapshotIntensity > 0) {
-          LutProcessor.applyToBitmapParallel(still.bitmap, snapshotLut, snapshotIntensity).also {
-            if (it !== still.bitmap) still.bitmap.recycle()
+          LutProcessor.applyToBitmapParallel(bmp, snapshotLut, snapshotIntensity).also {
+            if (it !== bmp) bmp.recycle()
           }
         } else {
-          still.bitmap
+          bmp
         }
         bitmaps.add(gradedFrame)
         onFrameProgress(i + 1)
         if (i < frameCount - 1) delay(420L)
       }
       val stitched = panoStitcher.stitchHorizontal(bitmaps) ?: return null
-      // LUT already applied per-frame before stitch; pass lutData = null to avoid double application
       val uri = mediaRepository.saveStillPhoto(
         bitmap = stitched,
         format = settings.photoFormat,
         lutData = null,
         displayNamePrefix = "PANO",
         watermark = watermark,
+        jpegQuality = settings.photoQualityPreset.jpegQuality,
       )
       stitched.recycle()
       return uri
@@ -1439,13 +1895,14 @@ class CameraController @Inject constructor(
     ic: ImageCapture,
     mirrorFront: Boolean,
     targetAspect: AspectRatioOption = AspectRatioOption.RATIO_4_3,
+    allowRawPassthrough: Boolean = false,
   ): CapturedStillResult? = suspendCancellableCoroutine { cont ->
     ic.takePicture(
       captureExecutor,
       object : ImageCapture.OnImageCapturedCallback() {
         override fun onCaptureSuccess(image: ImageProxy) {
           try {
-            val res = imageProxyToCapturedStill(image, mirrorFront, targetAspect)
+            val res = imageProxyToCapturedStill(image, mirrorFront, targetAspect, allowRawPassthrough)
             cont.resume(res)
           } catch (_: Exception) {
             cont.resume(null)
@@ -1466,19 +1923,37 @@ class CameraController @Inject constructor(
     image: ImageProxy,
     mirrorFront: Boolean,
     targetAspect: AspectRatioOption,
+    allowRawPassthrough: Boolean,
   ): CapturedStillResult? {
     val buffer = image.planes[0].buffer
     buffer.rewind()
     val bytes = ByteArray(buffer.remaining())
     buffer.get(bytes)
-    var working = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
 
-    // Apply ViewPort cropRect if JPEG buffer is uncropped and matches sensor dimensions
+    val rot = ((image.imageInfo.rotationDegrees % 360) + 360) % 360
     val crop = image.cropRect
+    val hasHalCropRect = crop.width() > 0 && crop.height() > 0 &&
+      (crop.left > 0 || crop.top > 0 || crop.width() < image.width || crop.height() < image.height)
+
+    // Jalur tanpa degradasi: langsung kembalikan byte JPEG asli ISP tanpa decode/compress ulang
+    if (allowRawPassthrough &&
+      !mirrorFront &&
+      !hasHalCropRect &&
+      !LosslessStillSaver.needsAspectCrop1x1(image.width, image.height, targetAspect)
+    ) {
+      return CapturedStillResult(
+        bitmap = null,
+        rawJpegBytes = bytes,
+        rotationDegrees = rot,
+        isRawPassthrough = true,
+      )
+    }
+
+    var working = LosslessStillSaver.decodeHighPrecisionBitmap(bytes) ?: return null
+
     if (working.width == image.width &&
       working.height == image.height &&
-      crop.width() > 0 && crop.height() > 0 &&
-      (crop.left > 0 || crop.top > 0 || crop.width() < working.width || crop.height() < working.height)
+      hasHalCropRect
     ) {
       val left = crop.left.coerceIn(0, working.width - 1)
       val top = crop.top.coerceIn(0, working.height - 1)
@@ -1491,7 +1966,6 @@ class CameraController @Inject constructor(
       }
     }
 
-    val rot = ((image.imageInfo.rotationDegrees % 360) + 360) % 360
     if (rot != 0 || mirrorFront) {
       val matrix = Matrix().apply {
         if (rot != 0) postRotate(rot.toFloat())
@@ -1504,7 +1978,6 @@ class CameraController @Inject constructor(
       }
     }
 
-    // Safety guarantee for 1:1 mode in case device HAL ignores ViewPort cropRect on JPEG capture
     if (targetAspect == AspectRatioOption.RATIO_1_1 && kotlin.math.abs(working.width - working.height) > 2) {
       val side = minOf(working.width, working.height)
       val x = ((working.width - side) / 2).coerceAtLeast(0)
@@ -1516,7 +1989,12 @@ class CameraController @Inject constructor(
       }
     }
 
-    return CapturedStillResult(bitmap = working, rawJpegBytes = bytes)
+    return CapturedStillResult(
+      bitmap = working,
+      rawJpegBytes = bytes,
+      rotationDegrees = rot,
+      isRawPassthrough = false,
+    )
   }
 
   fun toggleVideoRecording(onVideoSaved: (Uri) -> Unit) {

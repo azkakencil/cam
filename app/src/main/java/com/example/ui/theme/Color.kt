@@ -9,6 +9,7 @@ val TextPrimary = Color(0xFFFFFFFF)
 val TextSecondary = Color(0x99EBEBF5) // #EBEBF5 @ 60% alpha
 val TextMuted = Color(0x66EBEBF5)
 val IosYellow = Color(0xFFFFD60A)
+val IosBlue = Color(0xFF0A84FF)
 val IosRed = Color(0xFFFF453A)
 val IosGreen = Color(0xFF30D158)
 val GlassSpecularTop = Color(0x59FFFFFF) // ~0.35 alpha

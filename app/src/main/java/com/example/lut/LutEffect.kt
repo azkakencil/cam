@@ -238,7 +238,7 @@ class LutSurfaceProcessor(
     val target = outputSurfaces.remove(surfaceOutput) ?: return
     makeCurrentPbuffer()
     if (target.eglSurface != EGL14.EGL_NO_SURFACE) {
-      EGL14.eglDestroySurface(eglDisplay, target.eglSurface)
+      runCatching { EGL14.eglDestroySurface(eglDisplay, target.eglSurface) }
     }
     runCatching { target.surfaceOutput.close() }
   }
@@ -256,8 +256,18 @@ class LutSurfaceProcessor(
       val activeLut = if (desiredCompareOriginal) null else desiredLutData
       val hasLut = lutTexture.ensureUploaded(activeLut, isGles3) && desiredIntensity > 0.001f
 
+      val deadOutputs = mutableListOf<SurfaceOutput>()
       for (target in outputSurfaces.values.toList()) {
+        if (released) break
+        if (!target.surface.isValid || target.eglSurface == EGL14.EGL_NO_SURFACE) {
+          deadOutputs += target.surfaceOutput
+          continue
+        }
         if (!EGL14.eglMakeCurrent(eglDisplay, target.eglSurface, target.eglSurface, eglContext)) {
+          val err = EGL14.eglGetError()
+          if (err == EGL14.EGL_BAD_SURFACE || !target.surface.isValid) {
+            deadOutputs += target.surfaceOutput
+          }
           continue
         }
         target.surfaceOutput.updateTransformMatrix(outputMatrix, texMatrix)
@@ -267,11 +277,24 @@ class LutSurfaceProcessor(
         if (timestampNs > 0L) {
           EGLExt.eglPresentationTimeANDROID(eglDisplay, target.eglSurface, timestampNs)
         }
-        EGL14.eglSwapBuffers(eglDisplay, target.eglSurface)
+        val swapped = EGL14.eglSwapBuffers(eglDisplay, target.eglSurface)
+        if (!swapped) {
+          val swapErr = EGL14.eglGetError()
+          if (swapErr == EGL14.EGL_BAD_SURFACE || swapErr == EGL14.EGL_BAD_NATIVE_WINDOW || !target.surface.isValid) {
+            deadOutputs += target.surfaceOutput
+          }
+        }
       }
+      deadOutputs.forEach { removeOutputSurface(it) }
     } catch (t: Throwable) {
-      pipelineHealthy = false
-      onPipelineError(t)
+      if (!released) {
+        pipelineHealthy = false
+        onPipelineError(t)
+      }
+    } finally {
+      if (!released && glReady) {
+        runCatching { makeCurrentPbuffer() }
+      }
     }
   }
 
@@ -478,44 +501,54 @@ class LutSurfaceProcessor(
   fun release() {
     if (released) return
     released = true
+    val latch = CountDownLatch(1)
+    val onGlThread = Thread.currentThread() === glThread
     glExecutor.execute {
-      runCatching {
-        makeCurrentPbuffer()
-        outputSurfaces.values.toList().forEach { target ->
-          if (target.eglSurface != EGL14.EGL_NO_SURFACE) {
-            EGL14.eglDestroySurface(eglDisplay, target.eglSurface)
+      try {
+        runCatching {
+          makeCurrentPbuffer()
+          activeSurfaceTexture?.setOnFrameAvailableListener(null)
+          outputSurfaces.values.toList().forEach { target ->
+            if (target.eglSurface != EGL14.EGL_NO_SURFACE) {
+              EGL14.eglDestroySurface(eglDisplay, target.eglSurface)
+            }
+            runCatching { target.surfaceOutput.close() }
           }
-          runCatching { target.surfaceOutput.close() }
-        }
-        outputSurfaces.clear()
-        activeSurfaceTexture?.release()
-        activeSurfaceTexture = null
-        activeInputSurface?.release()
-        activeInputSurface = null
-        if (cameraTexId != 0) {
-          GLES20.glDeleteTextures(1, intArrayOf(cameraTexId), 0)
-          cameraTexId = 0
-        }
-        lutTexture.release()
-        if (programId != 0) {
-          GLES20.glDeleteProgram(programId)
-          programId = 0
-        }
-        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
-          EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-          if (pbufferSurface != EGL14.EGL_NO_SURFACE) {
-            EGL14.eglDestroySurface(eglDisplay, pbufferSurface)
-            pbufferSurface = EGL14.EGL_NO_SURFACE
+          outputSurfaces.clear()
+          activeSurfaceTexture?.release()
+          activeSurfaceTexture = null
+          activeInputSurface?.release()
+          activeInputSurface = null
+          if (cameraTexId != 0) {
+            GLES20.glDeleteTextures(1, intArrayOf(cameraTexId), 0)
+            cameraTexId = 0
           }
-          if (eglContext != EGL14.EGL_NO_CONTEXT) {
-            EGL14.eglDestroyContext(eglDisplay, eglContext)
-            eglContext = EGL14.EGL_NO_CONTEXT
+          lutTexture.release()
+          if (programId != 0) {
+            GLES20.glDeleteProgram(programId)
+            programId = 0
           }
-          EGL14.eglTerminate(eglDisplay)
-          eglDisplay = EGL14.EGL_NO_DISPLAY
+          if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            if (pbufferSurface != EGL14.EGL_NO_SURFACE) {
+              EGL14.eglDestroySurface(eglDisplay, pbufferSurface)
+              pbufferSurface = EGL14.EGL_NO_SURFACE
+            }
+            if (eglContext != EGL14.EGL_NO_CONTEXT) {
+              EGL14.eglDestroyContext(eglDisplay, eglContext)
+              eglContext = EGL14.EGL_NO_CONTEXT
+            }
+            EGL14.eglTerminate(eglDisplay)
+            eglDisplay = EGL14.EGL_NO_DISPLAY
+          }
         }
+        glThread.quitSafely()
+      } finally {
+        latch.countDown()
       }
-      glThread.quitSafely()
+    }
+    if (!onGlThread) {
+      runCatching { latch.await(250, TimeUnit.MILLISECONDS) }
     }
   }
 

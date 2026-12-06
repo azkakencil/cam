@@ -46,6 +46,7 @@ import com.example.ui.theme.TextSecondary
 fun QuickSettingsPanel(
   visible: Boolean,
   settings: SmoothSettingsState,
+  supportsUltraHdr: Boolean,
   luts: List<LutItem>,
   recentLutIds: List<String>,
   onSelectAspect: (AspectRatioOption) -> Unit,
@@ -213,9 +214,11 @@ fun QuickSettingsPanel(
           GlassChip(label = "Histogram", selected = settings.showHistogram, onClick = onToggleHistogram)
           GlassChip(label = "HDR", selected = settings.hdrEnabled, onClick = onToggleHdr)
           PhotoFormat.entries.forEach { fmt ->
+            val supported = fmt != PhotoFormat.JPEG_ULTRA_HDR || supportsUltraHdr
             GlassChip(
-              label = fmt.label,
+              label = if (supported) fmt.label else "${fmt.label} (N/A)",
               selected = settings.photoFormat == fmt,
+              enabled = supported,
               onClick = { onSelectFormat(fmt) },
             )
           }

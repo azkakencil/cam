@@ -21,6 +21,8 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -41,6 +43,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -48,7 +51,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.PhotoLibrary
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -78,6 +80,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntSize
@@ -118,8 +122,10 @@ import com.example.ui.components.ZoomSelector
 import com.example.ui.glass.GlassButton
 import com.example.ui.glass.GlassPill
 import com.example.ui.glass.GlassSurface
+import com.example.ui.glass.SerratedGearShape
 import com.example.ui.icons.SfFlashIcon
 import com.example.ui.icons.SfFlipCameraIcon
+import com.example.ui.icons.SfGearIcon
 import com.example.ui.icons.SfLivePhotoIcon
 import com.example.ui.theme.GlassSpecularTop
 import com.example.ui.theme.IosRed
@@ -197,13 +203,6 @@ fun CameraScreen(
 
   if (state.isGalleryOpen) {
     GalleryScreen(
-      items = state.galleryItems,
-      onExtractLiveMp4 = viewModel::extractLiveVideoFile,
-      onExtractBounceFrames = viewModel::extractBounceFrames,
-      onBuildLongExposure = viewModel::buildLongExposureBitmap,
-      onClearPlaybackCache = viewModel::clearPlaybackCache,
-      onShare = viewModel::shareMedia,
-      onDelete = viewModel::deleteMedia,
       onClose = { viewModel.setGalleryOpen(false) },
     )
     return
@@ -454,16 +453,24 @@ private fun CameraViewfinderContent(
       horizontalAlignment = Alignment.CenterHorizontally,
       verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-      GlassPill(
-        visible = state.isTopPillVisible,
-        tintAlpha = 0.36f,
-        horizontalPadding = 12.dp,
-        verticalPadding = 6.dp,
+      Row(
         modifier = Modifier
-          .widthIn(max = 560.dp)
-          .padding(horizontal = 14.dp)
-          .testTag("top_status_pill"),
+          .fillMaxWidth()
+          .widthIn(max = 600.dp)
+          .padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
       ) {
+        Box(
+          modifier = Modifier.weight(1f),
+          contentAlignment = Alignment.Center,
+        ) {
+          GlassPill(
+            visible = state.isTopPillVisible,
+            tintAlpha = 0.36f,
+            horizontalPadding = 12.dp,
+            verticalPadding = 6.dp,
+            modifier = Modifier.testTag("top_status_pill"),
+          ) {
         // Left: Flash mode
         Box(
           modifier = Modifier
@@ -531,16 +538,35 @@ private fun CameraViewfinderContent(
             )
           }
 
-          if (state.settings.eisMode != EisMode.OFF && state.capabilities.supportsEis) {
+          val stabLabel = state.stabilizationPlan.pillLabel
+          if (stabLabel != null && (state.mode == CameraMode.VIDEO || state.mode == CameraMode.CINEMATIC)) {
             Box(
               modifier = Modifier
                 .clip(RoundedCornerShape(999.dp))
                 .background(Color.White.copy(alpha = 0.14f))
+                .testTag("top_stabilization_pill")
                 .clickable { viewModel.setSmoothSheetOpen(true) }
                 .padding(horizontal = 8.dp, vertical = 3.dp),
             ) {
               Text(
-                text = if (state.settings.eisMode == EisMode.CINEMATIC) "EIS+" else "EIS",
+                text = stabLabel,
+                color = if (stabLabel.startsWith("Off", ignoreCase = true)) TextSecondary else IosYellow,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+              )
+            }
+          } else if (state.activeExtensionBadge != null) {
+            Box(
+              modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(IosYellow.copy(alpha = 0.20f))
+                .border(0.75.dp, IosYellow.copy(alpha = 0.65f), RoundedCornerShape(999.dp))
+                .testTag("top_extension_badge")
+                .clickable { viewModel.setSmoothSheetOpen(true) }
+                .padding(horizontal = 8.dp, vertical = 3.dp),
+            ) {
+              Text(
+                text = state.activeExtensionBadge,
                 color = IosYellow,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
@@ -571,27 +597,6 @@ private fun CameraViewfinderContent(
           }
         }
 
-        // Smoothcam shortcut icon
-        Box(
-          modifier = Modifier
-            .minimumInteractiveComponentSize()
-            .size(36.dp)
-            .clip(CircleShape)
-            .testTag("smooth_shortcut_button")
-            .clickable {
-              haptic.tick(view)
-              viewModel.setSmoothSheetOpen(true)
-            },
-          contentAlignment = Alignment.Center,
-        ) {
-          Icon(
-            imageVector = Icons.Rounded.Tune,
-            contentDescription = stringResource(R.string.cd_smooth_preferences),
-            tint = TextPrimary,
-            modifier = Modifier.size(19.dp),
-          )
-        }
-
         // Right: Chevron quick settings toggle
         Box(
           modifier = Modifier
@@ -612,11 +617,71 @@ private fun CameraViewfinderContent(
             modifier = Modifier.size(22.dp),
           )
         }
+          }
+        }
+
+        Spacer(modifier = Modifier.width(8.dp))
+
+        // Top-right corner: Serrated gear Fluid Glass button for Smoothcam Settings
+        AnimatedVisibility(
+          visible = state.isTopPillVisible,
+          enter = fadeIn() + scaleIn(initialScale = 0.9f),
+          exit = fadeOut() + scaleOut(targetScale = 0.9f),
+        ) {
+          val smoothPrefsDesc = stringResource(R.string.cd_smooth_preferences)
+          GlassButton(
+            onClick = { viewModel.setSmoothSheetOpen(true) },
+            size = 46.dp,
+            shape = remember { SerratedGearShape(teethCount = 10, valleyRatio = 0.83f) },
+            tintAlpha = 0.36f,
+            modifier = Modifier
+              .testTag("smooth_shortcut_button")
+              .semantics { contentDescription = smoothPrefsDesc },
+          ) {
+            SfGearIcon(
+              tint = TextPrimary,
+              size = 20.dp,
+            )
+          }
+        }
       }
 
       // Live Photo pulsing indicator & hold-still hint
       LivePulsingBadge(visible = state.isLiveBadgePulsing)
       HoldStillHintPill(visible = state.showHoldStillHint)
+
+      if (state.isNightCaptureActive) {
+        GlassSurface(shape = RoundedCornerShape(999.dp), tintAlpha = 0.55f) {
+          Text(
+            text = stringResource(R.string.photo_night_capturing),
+            color = IosYellow,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+          )
+        }
+      } else if (state.isSteadyWaitActive) {
+        GlassSurface(shape = RoundedCornerShape(999.dp), tintAlpha = 0.50f) {
+          Text(
+            text = stringResource(R.string.photo_steady_wait),
+            color = TextPrimary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+          )
+        }
+      }
+
+      if (state.zoomRatio > state.capabilities.opticalZoomThreshold + 0.1f && !state.isQuickSettingsOpen) {
+        GlassSurface(shape = RoundedCornerShape(999.dp), tintAlpha = 0.42f) {
+          Text(
+            text = stringResource(R.string.photo_digital_zoom_hint),
+            color = TextSecondary,
+            fontSize = 10.5.sp,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+          )
+        }
+      }
 
       if (state.lutPreviewMode == LutPreviewMode.CPU_APPROX_FALLBACK &&
         state.settings.selectedLutId != LutConstants.IDENTITY_LUT_ID
@@ -655,6 +720,7 @@ private fun CameraViewfinderContent(
       QuickSettingsPanel(
         visible = state.isQuickSettingsOpen,
         settings = state.settings,
+        supportsUltraHdr = state.capabilities.supportsUltraHdr,
         luts = state.luts,
         recentLutIds = state.recentLutIds,
         onSelectAspect = viewModel::setAspectRatio,
@@ -884,6 +950,7 @@ private fun CameraViewfinderContent(
         SmoothPreferencesSheet(
           settings = state.settings,
           capabilities = state.capabilities,
+          stabilizationPlan = state.stabilizationPlan,
           luts = state.luts,
           onOpenLutLibrary = { viewModel.setLutLibraryOpen(true) },
           onSelectLutIntensity = viewModel::setLutIntensity,
@@ -895,6 +962,16 @@ private fun CameraViewfinderContent(
           onSelectUiQuality = viewModel::setSmoothUiQuality,
           onSelectFps = viewModel::setTargetFps,
           onSelectEisMode = viewModel::setEisMode,
+          onSelectPhotoQualityPreset = viewModel::setPhotoQualityPreset,
+          onSelectPhotoFormat = viewModel::setPhotoFormat,
+          onToggleAutoNightMode = viewModel::setAutoNightModeEnabled,
+          onToggleSmartHoldStill = viewModel::setSmartHoldStillEnabled,
+          onToggleMaxResolution = viewModel::setMaxResolutionEnabled,
+          onSelectVideoResolution = viewModel::setVideoResolution,
+          onSelectVideoPriority = viewModel::setVideoPriority,
+          onToggleSaveSpaceHevc = viewModel::setSaveSpaceHevcEnabled,
+          onToggleHdr10Video = viewModel::setHdr10VideoEnabled,
+          onToggleSoftwareStab = viewModel::setSoftwareStabEnabled,
           onToggleLiveAudio = viewModel::setLiveAudioEnabled,
           onToggleSeparateLiveVideo = viewModel::setSaveSeparateLiveVideo,
           onToggleHoldStillHint = viewModel::setLiveHoldStillHintEnabled,

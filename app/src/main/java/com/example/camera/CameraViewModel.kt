@@ -25,12 +25,15 @@ import com.example.settings.CameraMode
 import com.example.settings.EisMode
 import com.example.settings.FlashModeOption
 import com.example.settings.PhotoFormat
+import com.example.settings.PhotoQualityPreset
 import com.example.settings.SmoothPreferencesRepository
 import com.example.settings.SmoothPreset
 import com.example.settings.SmoothSettingsState
 import com.example.settings.SmoothUiQuality
 import com.example.settings.SmoothZoomSpeed
 import com.example.settings.UltraWideMode
+import com.example.settings.VideoPriority
+import com.example.settings.VideoResolutionOption
 import com.example.settings.WatermarkPosition
 import com.example.settings.WatermarkStyle
 import com.example.util.FramePerformanceMonitor
@@ -103,6 +106,20 @@ data class CameraUiState(
   val isComparingOriginal: Boolean = false,
   val isImportingLut: Boolean = false,
   val lutFeedbackMessage: String? = null,
+  val stabilizationPlan: StabilizationPlan = StabilizationPlan(
+    kind = StabilizationKind.NONE,
+    usePreviewStabilization = false,
+    useVideoStabilization = false,
+    useOis = false,
+    useSoftwareGyroCrop = false,
+    resolvedResolution = VideoResolutionOption.FHD_1080P,
+    resolvedFps = 30,
+    targetVideoBitrateBps = 18_000_000,
+    pillLabel = null,
+  ),
+  val activeExtensionBadge: String? = null,
+  val isNightCaptureActive: Boolean = false,
+  val isSteadyWaitActive: Boolean = false,
 )
 
 private data class LutUiBundle(
@@ -116,6 +133,13 @@ private data class LutUiBundle(
   val feedbackMessage: String?,
 )
 
+private data class QualityStabBundle(
+  val plan: StabilizationPlan,
+  val extBadge: String?,
+  val nightActive: Boolean,
+  val steadyWait: Boolean,
+)
+
 @HiltViewModel
 class CameraViewModel @Inject constructor(
   @ApplicationContext private val appContext: Context,
@@ -124,6 +148,7 @@ class CameraViewModel @Inject constructor(
   private val mediaRepository: MediaRepository,
   private val livePhotoEngine: LivePhotoEngine,
   private val motionSensorManager: MotionSensorManager,
+  private val motionAnalyzer: MotionAnalyzer,
   private val framePerfMonitor: FramePerformanceMonitor,
   private val lutRepository: LutRepository,
 ) : ViewModel() {
@@ -183,6 +208,20 @@ class CameraViewModel @Inject constructor(
     )
   }
 
+  private val qualityStabBundleFlow = combine(
+    cameraController.stabilizationPlan,
+    cameraController.activeExtensionBadge,
+    cameraController.isNightCaptureActive,
+    cameraController.isSteadyWaitActive,
+  ) { plan, badge, night, steady ->
+    QualityStabBundle(
+      plan = plan,
+      extBadge = badge,
+      nightActive = night,
+      steadyWait = steady,
+    )
+  }
+
   val uiState: StateFlow<CameraUiState> = combine(
     preferences.settingsFlow,
     cameraController.capabilities,
@@ -220,6 +259,7 @@ class CameraViewModel @Inject constructor(
     busyRejectCounterFlow,
     cameraController.isScreenFlashActive,
     lutUiBundleFlow,
+    qualityStabBundleFlow,
   ) { values ->
     val settings = values[0] as SmoothSettingsState
     val caps = values[1] as CameraHardwareCapabilities
@@ -257,6 +297,7 @@ class CameraViewModel @Inject constructor(
     val busyReject = values[33] as Int
     val screenFlashActive = values[34] as Boolean
     val lutBundle = values[35] as LutUiBundle
+    val qsBundle = values[36] as QualityStabBundle
 
     CameraUiState(
       settings = settings,
@@ -268,7 +309,6 @@ class CameraViewModel @Inject constructor(
       isZoomDialOpen = dialOpen,
       isLensCrossfading = crossfade,
       isSwitchingCamera = switching,
-      // Top navigation pill is kept permanently visible per user preference
       isTopPillVisible = true,
       isQuickSettingsOpen = quickOpen,
       isSmoothSheetOpen = smoothOpen,
@@ -304,6 +344,10 @@ class CameraViewModel @Inject constructor(
       isComparingOriginal = lutBundle.isComparingOriginal,
       isImportingLut = lutBundle.isImporting,
       lutFeedbackMessage = lutBundle.feedbackMessage,
+      stabilizationPlan = qsBundle.plan,
+      activeExtensionBadge = qsBundle.extBadge,
+      isNightCaptureActive = qsBundle.nightActive,
+      isSteadyWaitActive = qsBundle.steadyWait,
     )
   }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), CameraUiState())
 
@@ -327,10 +371,19 @@ class CameraViewModel @Inject constructor(
         }
       }
     }
+    viewModelScope.launch {
+      cameraController.qualityNotice.collect { notice ->
+        if (notice != null) {
+          showToast(notice)
+          cameraController.clearQualityNotice()
+        }
+      }
+    }
   }
 
   fun onResumeSensors() {
     motionSensorManager.start()
+    motionAnalyzer.start()
     framePerfMonitor.start()
     val st = uiState.value
     livePhotoEngine.setEnabled(
@@ -341,6 +394,7 @@ class CameraViewModel @Inject constructor(
 
   fun onPauseSensors() {
     motionSensorManager.stop()
+    motionAnalyzer.stop()
     framePerfMonitor.stop()
     cameraController.stopRecordingIfActive()
     cameraController.releaseBuffersOnPause()
@@ -437,11 +491,6 @@ class CameraViewModel @Inject constructor(
       livePhotoEngine.setEnabled(false)
       if (uiState.value.settings.livePhotoEnabled) {
         showToast("Foto Live otomatis nonaktif di mode ${mode.label}")
-      }
-    }
-    if (mode == CameraMode.CINEMATIC) {
-      viewModelScope.launch {
-        preferences.updateEisMode(EisMode.CINEMATIC)
       }
     }
     rebindCurrent()
@@ -569,7 +618,11 @@ class CameraViewModel @Inject constructor(
             delay(90L)
             captureFlashFlow.value = false
           }
-          val outcome = cameraController.capturePhoto(state.mode, state.settings)
+          val outcome = cameraController.capturePhoto(
+            mode = state.mode,
+            settings = state.settings,
+            bypassHoldStill = timer > 0,
+          )
           capturingFlow.value = false
           when (outcome) {
             is CameraController.CapturePhotoOutcome.MotionPhotoSaved -> {
@@ -804,12 +857,85 @@ class CameraViewModel @Inject constructor(
   }
 
   fun setPhotoFormat(format: PhotoFormat) {
-    viewModelScope.launch { preferences.updatePhotoFormat(format) }
+    if (format == PhotoFormat.JPEG_ULTRA_HDR && !uiState.value.capabilities.supportsUltraHdr) {
+      showToast("Ultra HDR tidak didukung pada kamera ini")
+      return
+    }
+    viewModelScope.launch {
+      preferences.updatePhotoFormat(format)
+      rebindCurrent()
+    }
+  }
+
+  fun setPhotoQualityPreset(preset: PhotoQualityPreset) {
+    viewModelScope.launch { preferences.updatePhotoQualityPreset(preset) }
+  }
+
+  fun setAutoNightModeEnabled(enabled: Boolean) {
+    viewModelScope.launch {
+      preferences.updateAutoNightModeEnabled(enabled)
+      rebindCurrent()
+    }
+  }
+
+  fun setSmartHoldStillEnabled(enabled: Boolean) {
+    viewModelScope.launch { preferences.updateSmartHoldStillEnabled(enabled) }
+  }
+
+  fun setMaxResolutionEnabled(enabled: Boolean) {
+    viewModelScope.launch {
+      preferences.updateMaxResolutionEnabled(enabled)
+      rebindCurrent()
+    }
+  }
+
+  fun setVideoResolution(resolution: VideoResolutionOption) {
+    viewModelScope.launch {
+      preferences.updateVideoResolution(resolution)
+      rebindCurrent()
+    }
+  }
+
+  fun setVideoPriority(priority: VideoPriority) {
+    viewModelScope.launch {
+      preferences.updateVideoPriority(priority)
+      rebindCurrent()
+    }
+  }
+
+  fun setSaveSpaceHevcEnabled(enabled: Boolean) {
+    if (enabled && !uiState.value.capabilities.supportsHevcVideo) {
+      showToast("Encoder HEVC tidak tersedia pada perangkat ini")
+      return
+    }
+    viewModelScope.launch {
+      preferences.updateSaveSpaceHevcEnabled(enabled)
+      rebindCurrent()
+    }
+  }
+
+  fun setHdr10VideoEnabled(enabled: Boolean) {
+    if (enabled && !uiState.value.capabilities.supportsHdr10Video) {
+      showToast("Video HDR 10-bit (HLG) tidak didukung perangkat ini")
+      return
+    }
+    viewModelScope.launch {
+      preferences.updateHdr10VideoEnabled(enabled)
+      rebindCurrent()
+    }
+  }
+
+  fun setSoftwareStabEnabled(enabled: Boolean) {
+    viewModelScope.launch {
+      preferences.updateSoftwareStabEnabled(enabled)
+      rebindCurrent()
+    }
   }
 
   fun setEisMode(mode: EisMode) {
-    if (!uiState.value.capabilities.supportsEis && mode != EisMode.OFF) {
-      showToast("EIS tidak didukung oleh hardware kamera ini")
+    val caps = uiState.value.capabilities
+    if (mode != EisMode.OFF && mode != EisMode.AUTO && !caps.supportsEis && !caps.supportsPreviewStabilization) {
+      showToast("EIS hardware tidak didukung — gunakan mode Otomatis")
       return
     }
     viewModelScope.launch {

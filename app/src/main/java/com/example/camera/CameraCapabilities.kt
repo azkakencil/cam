@@ -9,9 +9,14 @@ import android.media.CamcorderProfile
 import android.media.MediaRecorder
 import android.os.Build
 import android.util.Range
+import android.hardware.camera2.params.DynamicRangeProfiles
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.core.CameraInfo
+import androidx.camera.core.DynamicRange
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.Preview
 import androidx.camera.video.ExperimentalHighSpeedVideo
+import androidx.camera.video.Recorder
 import com.example.settings.UltraWideMode
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
@@ -27,11 +32,22 @@ data class CameraHardwareCapabilities(
   val availableZoomStops: List<Float> = listOf(0.5f, 0.6f, 1.0f, 2.0f),
   val supportsEis: Boolean = false,
   val supportsPreviewStabilization: Boolean = false,
+  val supportsVideoStabilizationApi: Boolean = false,
   val supportsOis: Boolean = false,
   val supportsDistortionCorrection: Boolean = false,
+  val supports4k30: Boolean = false,
   val supports4k60: Boolean = false,
+  val supports1080p60: Boolean = false,
   val supportedHighSpeedFps: List<Int> = emptyList(),
+  val supportedAeFpsRanges: List<Range<Int>> = emptyList(),
   val supportsRaw: Boolean = false,
+  val supportsZsl: Boolean = false,
+  val supportsUltraHdr: Boolean = false,
+  val supportsNoiseReductionHq: Boolean = false,
+  val supportsEdgeHq: Boolean = false,
+  val supportsAberrationHq: Boolean = false,
+  val supportsShadingHq: Boolean = false,
+  val supportsHotPixelHq: Boolean = false,
   val isoRange: Range<Int> = Range(50, 3200),
   val exposureTimeRangeNs: Range<Long> = Range(100_000L, 250_000_000L),
   val minFocusDistanceDiopters: Float = 0f,
@@ -39,9 +55,14 @@ data class CameraHardwareCapabilities(
   val exposureStep: Float = 0.33f,
   val supportsBokehExtension: Boolean = false,
   val supportsHdrExtension: Boolean = false,
+  val supportsNightExtension: Boolean = false,
+  val supportsAutoExtension: Boolean = false,
   val hasCamcorderProfiles: Boolean = true,
   val supportsVideoRecording: Boolean = true,
+  val supportsHevcVideo: Boolean = false,
+  val supportsHdr10Video: Boolean = false,
   val hasFlashUnit: Boolean = true,
+  val opticalZoomThreshold: Float = 2.0f,
 )
 
 @Singleton
@@ -62,6 +83,13 @@ class CameraCapabilitiesInspector @Inject constructor(
     var supportsOis = false
     var supportsDistortion = false
     var supportsRaw = false
+    var supportsNrHq = false
+    var supportsEdgeHq = false
+    var supportsAberrationHq = false
+    var supportsShadingHq = false
+    var supportsHotPixelHq = false
+    var supports10BitSensor = false
+    var aeFpsRanges: List<Range<Int>> = emptyList()
     var isoRange = Range(50, 3200)
     var exposureRange = Range(100_000L, 250_000_000L)
     var minFocusDiopters = 10f
@@ -151,6 +179,45 @@ class CameraCapabilitiesInspector @Inject constructor(
             }
           }
 
+          val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: intArrayOf()
+          if (nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
+            supportsNrHq = true
+          }
+
+          val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: intArrayOf()
+          if (edgeModes.contains(CameraMetadata.EDGE_MODE_HIGH_QUALITY)) {
+            supportsEdgeHq = true
+          }
+
+          val aberrationModes = chars.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES) ?: intArrayOf()
+          if (aberrationModes.contains(CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)) {
+            supportsAberrationHq = true
+          }
+
+          val shadingModes = chars.get(CameraCharacteristics.SHADING_AVAILABLE_MODES) ?: intArrayOf()
+          if (shadingModes.contains(CameraMetadata.SHADING_MODE_HIGH_QUALITY)) {
+            supportsShadingHq = true
+          }
+
+          val hotPixelModes = chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: intArrayOf()
+          if (hotPixelModes.contains(CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)) {
+            supportsHotPixelHq = true
+          }
+
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DYNAMIC_RANGE_TEN_BIT)) {
+              val drProfiles = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
+              val supported = drProfiles?.supportedProfiles.orEmpty()
+              if (supported.contains(DynamicRangeProfiles.HLG10)) {
+                supports10BitSensor = true
+              }
+            }
+          }
+
+          if (aeFpsRanges.isEmpty()) {
+            aeFpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.toList().orEmpty()
+          }
+
           if (caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)) {
             supportsRaw = true
           }
@@ -180,6 +247,14 @@ class CameraCapabilitiesInspector @Inject constructor(
       supportsOis = supportsOis,
       supportsDistortionCorrection = supportsDistortion,
       supportsRaw = supportsRaw,
+      supportsNoiseReductionHq = supportsNrHq,
+      supportsEdgeHq = supportsEdgeHq,
+      supportsAberrationHq = supportsAberrationHq,
+      supportsShadingHq = supportsShadingHq,
+      supportsHotPixelHq = supportsHotPixelHq,
+      supportsHdr10Video = supports10BitSensor,
+      supportsHevcVideo = hasHevcEncoderSupport(),
+      supportedAeFpsRanges = aeFpsRanges,
       isoRange = isoRange,
       exposureTimeRangeNs = exposureRange,
       minFocusDistanceDiopters = minFocusDiopters,
@@ -235,6 +310,15 @@ class CameraCapabilitiesInspector @Inject constructor(
     }.getOrDefault(false)
   }
 
+  fun hasHevcEncoderSupport(): Boolean {
+    return runCatching {
+      val codecs = android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos
+      codecs.any { info ->
+        info.isEncoder && info.supportedTypes.any { it.equals("video/hevc", ignoreCase = true) }
+      }
+    }.getOrDefault(false)
+  }
+
   private fun hasValidProfileInList(cameraId: String?, qualities: IntArray): Boolean {
     val camStr = cameraId ?: return false
     val idInt = camStr.toIntOrNull() ?: return false
@@ -246,7 +330,9 @@ class CameraCapabilitiesInspector @Inject constructor(
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
           val all = CamcorderProfile.getAll(camStr, q)
           val profiles = all?.videoProfiles
-          !profiles.isNullOrEmpty() && profiles.any { it.width > 0 && it.height > 0 }
+          !profiles.isNullOrEmpty() && profiles.any {
+            it.width >= 640 && it.height >= 480 && it.bitrate > 0 && it.frameRate > 0
+          }
         } else {
           true
         }
@@ -260,6 +346,8 @@ class CameraCapabilitiesInspector @Inject constructor(
     cameraInfo: CameraInfo,
     supportsBokehExt: Boolean,
     supportsHdrExt: Boolean,
+    supportsNightExt: Boolean = false,
+    supportsAutoExt: Boolean = false,
     ultraWideMode: UltraWideMode = UltraWideMode.BOTH,
   ): CameraHardwareCapabilities {
     val zoomState = cameraInfo.zoomState.value
@@ -285,6 +373,8 @@ class CameraCapabilitiesInspector @Inject constructor(
     val supportsVideo = !videoSizes.isNullOrEmpty()
     val uhdSupported = videoSizes?.any { it.width >= 3840 && it.height >= 2160 } == true ||
       hasValidProfileInList(cameraId, intArrayOf(CamcorderProfile.QUALITY_2160P))
+    val fhdSupported = videoSizes?.any { it.width >= 1920 && it.height >= 1080 } == true ||
+      hasValidProfileInList(cameraId, intArrayOf(CamcorderProfile.QUALITY_1080P))
 
     val highSpeedFps = buildList {
       if (hasHighSpeed) {
@@ -296,18 +386,59 @@ class CameraCapabilitiesInspector @Inject constructor(
 
     val supportedFps60 = cameraInfo.supportedFrameRateRanges.any { it.upper >= 60 }
 
+    val zslSupported = runCatching { cameraInfo.isZslSupported }.getOrDefault(false)
+    val ultraHdrSupported = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      runCatching {
+        ImageCapture.getImageCaptureCapabilities(cameraInfo)
+          .supportedOutputFormats
+          .contains(ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR)
+      }.getOrDefault(false)
+    } else {
+      false
+    }
+
+    val previewCapStab = runCatching {
+      Preview.getPreviewCapabilities(cameraInfo).isStabilizationSupported
+    }.getOrDefault(false)
+
+    // Derive video stabilization and HLG10 directly from Camera2/CameraInfo without calling
+    // Recorder.getVideoCapabilities(cameraInfo), which logs E/CapabilitiesByQuality errors when
+    // EncoderProfiles are absent or unsupported on emulators/some devices.
+    val videoCapStab = base.supportsEis
+    val hlgSupported = base.supportsHdr10Video && runCatching {
+      cameraInfo.querySupportedDynamicRanges(setOf(DynamicRange.HLG_10_BIT))
+        .contains(DynamicRange.HLG_10_BIT)
+    }.getOrDefault(false)
+
+    val aeRanges = chars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+      ?.toList()
+      ?: base.supportedAeFpsRanges
+
+    val opticalThreshold = if (maxZoom >= 4.5f) 3.0f else if (maxZoom >= 2.0f) 2.0f else 1.5f
+
     return base.copy(
       hasUltraWide = hasUltra,
       ultraWideMinZoom = effectiveMinZoom,
       maxZoomRatio = maxZoom,
       availableZoomStops = stops,
+      supportsPreviewStabilization = base.supportsPreviewStabilization || previewCapStab,
+      supportsVideoStabilizationApi = videoCapStab || base.supportsEis,
+      supports4k30 = uhdSupported,
       supports4k60 = uhdSupported && supportedFps60,
+      supports1080p60 = fhdSupported && supportedFps60,
       supportedHighSpeedFps = highSpeedFps,
+      supportedAeFpsRanges = aeRanges,
+      supportsZsl = zslSupported,
+      supportsUltraHdr = ultraHdrSupported,
       supportsBokehExtension = supportsBokehExt,
       supportsHdrExtension = supportsHdrExt,
+      supportsNightExtension = supportsNightExt,
+      supportsAutoExtension = supportsAutoExt,
       hasCamcorderProfiles = hasProfiles,
       supportsVideoRecording = supportsVideo,
+      supportsHdr10Video = hlgSupported,
       hasFlashUnit = cameraInfo.hasFlashUnit(),
+      opticalZoomThreshold = opticalThreshold,
     )
   }
 

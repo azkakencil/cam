@@ -1,9 +1,11 @@
 package com.example.media
 
+import android.app.RecoverableSecurityException
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentSender
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.LinearGradient
@@ -33,10 +35,10 @@ import com.example.settings.WatermarkStyle
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -46,6 +48,7 @@ import java.util.Date
 import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.math.roundToInt
 
 data class SoftCamMediaItem(
   val uri: Uri,
@@ -54,7 +57,96 @@ data class SoftCamMediaItem(
   val isMotionPhoto: Boolean,
   val companionVideoUri: Uri? = null,
   val dateAddedSec: Long = 0L,
+  val isFavorite: Boolean = false,
+  val durationMs: Long = 0L,
+  val width: Int = 0,
+  val height: Int = 0,
+  val sizeBytes: Long = 0L,
 )
+
+sealed class DeleteMediaResult {
+  data class Success(val deletedUris: List<Uri>) : DeleteMediaResult()
+  data class NeedsConfirmation(val intentSender: IntentSender, val pendingUris: List<Uri>) : DeleteMediaResult()
+  data class Failed(val message: String) : DeleteMediaResult()
+}
+
+data class MediaExifDetails(
+  val displayName: String,
+  val dateAddedSec: Long,
+  val width: Int,
+  val height: Int,
+  val sizeBytes: Long,
+  val cameraName: String?,
+  val lensInfo: String?,
+  val iso: String?,
+  val shutterSpeed: String?,
+  val aperture: String?,
+  val focalLength: String?,
+  val locationLabel: String?,
+  val isMotionPhoto: Boolean,
+  val liveClipDurationMs: Long,
+  val isVideo: Boolean,
+  val videoDurationMs: Long,
+)
+
+object ExifInfoMapper {
+  fun formatExposureTime(raw: String?): String? {
+    val sec = parseRationalOrDouble(raw) ?: return null
+    if (sec <= 0.0) return null
+    return if (sec >= 1.0) {
+      String.format(Locale.US, "%.1f s", sec)
+    } else {
+      val denom = (1.0 / sec).roundToInt().coerceAtLeast(1)
+      "1/$denom s"
+    }
+  }
+
+  fun formatAperture(raw: String?): String? {
+    val f = parseRationalOrDouble(raw) ?: return null
+    if (f <= 0.0) return null
+    val formatted = if ((f * 10.0) % 10.0 == 0.0) {
+      f.toInt().toString()
+    } else {
+      String.format(Locale.US, "%.1f", f)
+    }
+    return "f/$formatted"
+  }
+
+  fun formatFocalLength(raw: String?): String? {
+    val mm = parseRationalOrDouble(raw) ?: return null
+    if (mm <= 0.0) return null
+    return "${mm.roundToInt()} mm"
+  }
+
+  fun formatFileSize(bytes: Long): String {
+    if (bytes <= 0L) return "—"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return String.format(Locale.US, "%.0f KB", kb.coerceAtLeast(1.0))
+    val mb = kb / 1024.0
+    return String.format(Locale.US, "%.1f MB", mb)
+  }
+
+  fun parseRationalOrDouble(raw: String?): Double? {
+    if (raw.isNullOrBlank()) return null
+    val trimmed = raw.trim()
+    val slashIdx = trimmed.indexOf('/')
+    if (slashIdx > 0) {
+      val num = trimmed.substring(0, slashIdx).toDoubleOrNull() ?: return null
+      val den = trimmed.substring(slashIdx + 1).toDoubleOrNull() ?: return null
+      if (den == 0.0) return null
+      return num / den
+    }
+    return trimmed.toDoubleOrNull()
+  }
+
+  fun buildCameraLabel(make: String?, model: String?): String? {
+    val cleanMake = make?.trim().orEmpty()
+    val cleanModel = model?.trim().orEmpty()
+    if (cleanMake.isEmpty() && cleanModel.isEmpty()) return null
+    if (cleanModel.startsWith(cleanMake, ignoreCase = true)) return cleanModel
+    return listOf(cleanMake, cleanModel).filter { it.isNotEmpty() }.joinToString(" ")
+  }
+}
 
 data class WatermarkRenderConfig(
   val enabled: Boolean,
@@ -90,43 +182,56 @@ class MediaRepository @Inject constructor(
     private const val PLAYBACK_CACHE_DIR = "live_playback"
     private const val MAX_PLAYBACK_CACHE_BYTES = 32L * 1024L * 1024L
     private const val MIN_FREE_STORAGE_BYTES = 20L * 1024L * 1024L
-
-    private val PRESERVED_EXIF_TAGS = arrayOf(
-      ExifInterface.TAG_DATETIME,
-      ExifInterface.TAG_DATETIME_ORIGINAL,
-      ExifInterface.TAG_DATETIME_DIGITIZED,
-      ExifInterface.TAG_MAKE,
-      ExifInterface.TAG_MODEL,
-      ExifInterface.TAG_EXPOSURE_TIME,
-      ExifInterface.TAG_F_NUMBER,
-      ExifInterface.TAG_FOCAL_LENGTH,
-      ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
-      ExifInterface.TAG_WHITE_BALANCE,
-      ExifInterface.TAG_FLASH,
-      ExifInterface.TAG_GPS_LATITUDE,
-      ExifInterface.TAG_GPS_LATITUDE_REF,
-      ExifInterface.TAG_GPS_LONGITUDE,
-      ExifInterface.TAG_GPS_LONGITUDE_REF,
-      ExifInterface.TAG_GPS_ALTITUDE,
-      ExifInterface.TAG_GPS_ALTITUDE_REF,
-      ExifInterface.TAG_GPS_TIMESTAMP,
-      ExifInterface.TAG_GPS_DATESTAMP,
-    )
   }
 
+  private val refreshTriggerFlow = MutableStateFlow(0L)
+
   val galleryItemsFlow: Flow<List<SoftCamMediaItem>> =
-    preferences.savedMediaUrisFlow.map { uris ->
+    combine(
+      preferences.savedMediaUrisFlow,
+      preferences.favoriteMediaUrisFlow,
+      refreshTriggerFlow,
+    ) { uris, favUris, _ ->
       withContext(Dispatchers.IO) {
-        val loaded = uris.mapNotNull { resolveMediaItem(Uri.parse(it)) }
-        if (loaded.isNotEmpty()) loaded else queryOwnedMediaStoreFallback()
+        val loaded = uris.mapNotNull { resolveMediaItem(Uri.parse(it), favUris) }
+        if (loaded.isNotEmpty()) loaded else queryOwnedMediaStoreFallback(favUris)
       }
     }
+
+  fun refreshGallery() {
+    refreshTriggerFlow.value += 1L
+  }
 
   fun hasEnoughStorageSpace(): Boolean {
     return runCatching {
       val stat = StatFs(context.cacheDir.absolutePath)
       stat.availableBytes >= MIN_FREE_STORAGE_BYTES
     }.getOrDefault(true)
+  }
+
+  suspend fun saveRawStillPhoto(
+    rawJpegBytes: ByteArray,
+    rotationDegrees: Int = 0,
+    mirrorFront: Boolean = false,
+    displayNamePrefix: String = "IMG",
+  ): Uri? = withContext(Dispatchers.IO) {
+    if (!hasEnoughStorageSpace() || rawJpegBytes.isEmpty()) return@withContext null
+    val dateStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+    val filename = "${displayNamePrefix}_$dateStamp.jpg"
+    val preparedFile = LosslessStillSaver.writeRawJpegWithOrientationFallback(
+      cacheDir = context.cacheDir,
+      rawJpegBytes = rawJpegBytes,
+      rotationDegrees = rotationDegrees,
+      mirrorFront = mirrorFront,
+    ) ?: return@withContext null
+
+    val savedUri = try {
+      insertFileIntoMediaStore(preparedFile, filename, "image/jpeg", isVideo = false)
+    } finally {
+      preparedFile.delete()
+    }
+    savedUri?.let { preferences.prependMediaUri(it.toString()) }
+    savedUri
   }
 
   suspend fun saveStillPhoto(
@@ -137,6 +242,7 @@ class MediaRepository @Inject constructor(
     displayNamePrefix: String = "IMG",
     watermark: WatermarkRenderConfig? = null,
     originalExifBytes: ByteArray? = null,
+    jpegQuality: Int = 98,
   ): Uri? = withContext(Dispatchers.IO) {
     if (!hasEnoughStorageSpace()) return@withContext null
 
@@ -154,16 +260,17 @@ class MediaRepository @Inject constructor(
     val ext = if (useHeif) "heic" else "jpg"
     val mime = if (useHeif) "image/heic" else "image/jpeg"
     val filename = "${displayNamePrefix}_$dateStamp.$ext"
+    val effectiveQuality = jpegQuality.coerceIn(96, 100)
 
     val savedUri = if (useHeif) {
       val heicFile = encodeBitmapToHeicFile(prepared, System.currentTimeMillis())
       if (heicFile != null) {
         insertFileIntoMediaStore(heicFile, filename, mime, isVideo = false).also { heicFile.delete() }
       } else {
-        saveJpegBitmap(prepared, "${displayNamePrefix}_$dateStamp.jpg", originalExifBytes)
+        saveJpegBitmap(prepared, "${displayNamePrefix}_$dateStamp.jpg", originalExifBytes, effectiveQuality)
       }
     } else {
-      saveJpegBitmap(prepared, filename, originalExifBytes)
+      saveJpegBitmap(prepared, filename, originalExifBytes, effectiveQuality)
     }
 
     if (prepared !== bitmap) prepared.recycle()
@@ -174,9 +281,11 @@ class MediaRepository @Inject constructor(
   /**
    * Saves a single Google Motion Photo 1.0 JPEG (with APP1 XMP container + appended MP4 directly after EOI)
    * using IS_PENDING during write. Companion LIVE_*.mp4 is only saved if [saveSeparateClip] is true.
+   * Jika [rawPassthroughJpegBytes] tersedia (tanpa LUT/watermark/crop piksel), byte asli ISP dipakai langsung
+   * agar ketajaman, EXIF, dan Ultra HDR gain map terjaga 100%.
    */
   suspend fun saveMotionPhoto(
-    stillBitmap: Bitmap,
+    stillBitmap: Bitmap?,
     mp4ClipFile: File,
     presentationTimestampUs: Long,
     lutData: LutData? = null,
@@ -184,6 +293,10 @@ class MediaRepository @Inject constructor(
     watermark: WatermarkRenderConfig? = null,
     originalExifBytes: ByteArray? = null,
     saveSeparateClip: Boolean = false,
+    rawPassthroughJpegBytes: ByteArray? = null,
+    rotationDegrees: Int = 0,
+    mirrorFront: Boolean = false,
+    jpegQuality: Int = 98,
   ): Uri? = withContext(Dispatchers.IO) {
     if (!hasEnoughStorageSpace()) {
       mp4ClipFile.delete()
@@ -191,26 +304,63 @@ class MediaRepository @Inject constructor(
     }
     if (!mp4ClipFile.exists() || mp4ClipFile.length() <= 1024L) {
       mp4ClipFile.delete()
+      if (rawPassthroughJpegBytes != null) {
+        return@withContext saveRawStillPhoto(
+          rawJpegBytes = rawPassthroughJpegBytes,
+          rotationDegrees = rotationDegrees,
+          mirrorFront = mirrorFront,
+        )
+      }
+      val bmp = stillBitmap ?: return@withContext null
       return@withContext saveStillPhoto(
-        bitmap = stillBitmap,
+        bitmap = bmp,
         format = PhotoFormat.JPEG,
         lutData = lutData,
         lutIntensity = lutIntensity,
         watermark = watermark,
         originalExifBytes = originalExifBytes,
+        jpegQuality = jpegQuality,
       )
     }
 
-    val filtered = if (lutData != null && lutIntensity > 0) {
-      LutProcessor.applyToBitmapParallel(stillBitmap, lutData, lutIntensity)
+    val jpegWithExif: ByteArray = if (rawPassthroughJpegBytes != null) {
+      val orientedFile = LosslessStillSaver.writeRawJpegWithOrientationFallback(
+        cacheDir = context.cacheDir,
+        rawJpegBytes = rawPassthroughJpegBytes,
+        rotationDegrees = rotationDegrees,
+        mirrorFront = mirrorFront,
+      )
+      if (orientedFile != null) {
+        try {
+          orientedFile.readBytes()
+        } finally {
+          orientedFile.delete()
+        }
+      } else {
+        rawPassthroughJpegBytes
+      }
     } else {
-      stillBitmap
-    }
-    val prepared = applyWatermarkIfEnabled(filtered, watermark)
-    if (filtered !== stillBitmap && prepared !== filtered) filtered.recycle()
+      val baseBmp = stillBitmap ?: run {
+        mp4ClipFile.delete()
+        return@withContext null
+      }
+      val filtered = if (lutData != null && lutIntensity > 0) {
+        LutProcessor.applyToBitmapParallel(baseBmp, lutData, lutIntensity)
+      } else {
+        baseBmp
+      }
+      val prepared = applyWatermarkIfEnabled(filtered, watermark)
+      if (filtered !== baseBmp && prepared !== filtered) filtered.recycle()
 
-    val jpegWithExif = encodeStillWithPreservedExif(prepared, originalExifBytes)
-    if (prepared !== stillBitmap) prepared.recycle()
+      val encoded = LosslessStillSaver.encodeBitmapWithPreservedMetadata(
+        cacheDir = context.cacheDir,
+        bitmap = prepared,
+        originalJpegBytes = originalExifBytes,
+        jpegQuality = jpegQuality,
+      )
+      if (prepared !== baseBmp) prepared.recycle()
+      encoded
+    }
 
     val mp4Length = mp4ClipFile.length()
     val xmpXml = MotionPhotoXmp.buildMotionPhotoXmp(
@@ -275,16 +425,85 @@ class MediaRepository @Inject constructor(
     preferences.prependMediaUri(uri.toString())
   }
 
-  suspend fun deleteMedia(uri: Uri): Boolean = withContext(Dispatchers.IO) {
-    val deleted = runCatching {
-      if (uri.scheme == "content") {
-        context.contentResolver.delete(uri, null, null) > 0
-      } else {
-        File(uri.path ?: "").delete()
+  suspend fun toggleFavorite(item: SoftCamMediaItem, targetFavorite: Boolean): Boolean =
+    withContext(Dispatchers.IO) {
+      preferences.setMediaFavoriteFallback(item.uri.toString(), targetFavorite)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && item.uri.scheme == "content") {
+        runCatching {
+          val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.IS_FAVORITE, if (targetFavorite) 1 else 0)
+          }
+          context.contentResolver.update(item.uri, values, null, null)
+        }
       }
-    }.getOrDefault(false)
-    preferences.removeMediaUri(uri.toString())
-    deleted
+      refreshGallery()
+      true
+    }
+
+  suspend fun requestDeleteMedia(uris: List<Uri>): DeleteMediaResult = withContext(Dispatchers.IO) {
+    if (uris.isEmpty()) return@withContext DeleteMediaResult.Success(emptyList())
+    val deleted = mutableListOf<Uri>()
+    val remainingContent = mutableListOf<Uri>()
+
+    for (uri in uris) {
+      if (uri.scheme != "content") {
+        val removed = runCatching { File(uri.path ?: "").delete() }.getOrDefault(false)
+        if (removed) deleted += uri
+        continue
+      }
+      try {
+        val count = context.contentResolver.delete(uri, null, null)
+        if (count > 0) {
+          deleted += uri
+        } else {
+          remainingContent += uri
+        }
+      } catch (rse: RecoverableSecurityException) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+          confirmDeletedUris(deleted)
+          return@withContext DeleteMediaResult.NeedsConfirmation(
+            intentSender = rse.userAction.actionIntent.intentSender,
+            pendingUris = listOf(uri) + remainingContent,
+          )
+        }
+        remainingContent += uri
+      } catch (_: SecurityException) {
+        remainingContent += uri
+      } catch (_: Throwable) {
+        remainingContent += uri
+      }
+    }
+
+    if (deleted.isNotEmpty()) {
+      confirmDeletedUris(deleted)
+    }
+
+    if (remainingContent.isEmpty()) {
+      return@withContext DeleteMediaResult.Success(deleted)
+    }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      val sender = runCatching {
+        MediaStore.createDeleteRequest(context.contentResolver, remainingContent).intentSender
+      }.getOrNull()
+      if (sender != null) {
+        return@withContext DeleteMediaResult.NeedsConfirmation(sender, remainingContent)
+      }
+    }
+
+    DeleteMediaResult.Failed("Tidak dapat menghapus sebagian media dari penyimpanan")
+  }
+
+  suspend fun confirmDeletedUris(uris: List<Uri>) {
+    uris.forEach { preferences.removeMediaUri(it.toString()) }
+    refreshGallery()
+  }
+
+  suspend fun deleteMedia(uri: Uri): Boolean = withContext(Dispatchers.IO) {
+    when (requestDeleteMedia(listOf(uri))) {
+      is DeleteMediaResult.Success -> true
+      else -> false
+    }
   }
 
   fun shareMedia(uri: Uri, isVideo: Boolean) {
@@ -297,6 +516,63 @@ class MediaRepository @Inject constructor(
     context.startActivity(Intent.createChooser(intent, "Bagikan dari SoftCam").apply {
       addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     })
+  }
+
+  fun shareMediaMultiple(items: List<SoftCamMediaItem>) {
+    if (items.isEmpty()) return
+    if (items.size == 1) {
+      shareMedia(items.first().uri, items.first().isVideo)
+      return
+    }
+    val allVideos = items.all { it.isVideo }
+    val allImages = items.all { !it.isVideo }
+    val mime = when {
+      allVideos -> "video/*"
+      allImages -> "image/*"
+      else -> "*/*"
+    }
+    val uris = ArrayList<Uri>(items.map { it.uri })
+    val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+      type = mime
+      putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    context.startActivity(Intent.createChooser(intent, "Bagikan ${items.size} item dari SoftCam").apply {
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    })
+  }
+
+  suspend fun saveCopy(item: SoftCamMediaItem): Uri? = withContext(Dispatchers.IO) {
+    if (!hasEnoughStorageSpace()) return@withContext null
+    val ext = item.displayName.substringAfterLast('.', if (item.isVideo) "mp4" else "jpg")
+    val base = item.displayName.substringBeforeLast('.')
+    val copyName = "${base}_copy_${System.currentTimeMillis() % 10000}.$ext"
+    val mime = context.contentResolver.getType(item.uri)
+      ?: if (item.isVideo) "video/mp4" else "image/jpeg"
+    val tmp = File(context.cacheDir, "copy_${System.nanoTime()}.$ext")
+    try {
+      val copied = context.contentResolver.openInputStream(item.uri)?.use { input ->
+        FileOutputStream(tmp).use { out ->
+          val buf = ByteArray(64 * 1024)
+          while (true) {
+            val r = input.read(buf)
+            if (r <= 0) break
+            out.write(buf, 0, r)
+          }
+        }
+        true
+      } ?: false
+      if (!copied || tmp.length() == 0L) return@withContext null
+      val newUri = insertFileIntoMediaStore(tmp, copyName, mime, item.isVideo)
+      newUri?.let {
+        preferences.prependMediaUri(it.toString())
+        refreshGallery()
+      }
+      newUri
+    } finally {
+      tmp.delete()
+    }
   }
 
   /**
@@ -455,40 +731,18 @@ class MediaRepository @Inject constructor(
     return Bitmap.createScaledBitmap(src, w, h, true)
   }
 
-  private fun encodeStillWithPreservedExif(
-    bitmap: Bitmap,
-    originalExifBytes: ByteArray?,
-  ): ByteArray {
-    val tmp = File(context.cacheDir, "exif_tmp_${System.nanoTime()}.jpg")
-    return try {
-      FileOutputStream(tmp).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-      if (originalExifBytes != null && originalExifBytes.isNotEmpty()) {
-        runCatching {
-          val srcExif = ExifInterface(ByteArrayInputStream(originalExifBytes))
-          val dstExif = ExifInterface(tmp)
-          for (tag in PRESERVED_EXIF_TAGS) {
-            val value = srcExif.getAttribute(tag)
-            if (value != null) {
-              dstExif.setAttribute(tag, value)
-            }
-          }
-          // Still bitmap is already rotated/mirrored upright
-          dstExif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
-          dstExif.saveAttributes()
-        }
-      }
-      tmp.readBytes()
-    } finally {
-      tmp.delete()
-    }
-  }
-
   private fun saveJpegBitmap(
     bitmap: Bitmap,
     filename: String,
     originalExifBytes: ByteArray?,
+    jpegQuality: Int = 98,
   ): Uri? {
-    val bytes = encodeStillWithPreservedExif(bitmap, originalExifBytes)
+    val bytes = LosslessStillSaver.encodeBitmapWithPreservedMetadata(
+      cacheDir = context.cacheDir,
+      bitmap = bitmap,
+      originalJpegBytes = originalExifBytes,
+      jpegQuality = jpegQuality,
+    )
     val tmp = File(context.cacheDir, filename)
     return try {
       FileOutputStream(tmp).use { it.write(bytes) }
@@ -564,6 +818,101 @@ class MediaRepository @Inject constructor(
     }.getOrNull()
   }
 
+  suspend fun hasAudioTrack(uri: Uri): Boolean = withContext(Dispatchers.IO) {
+    val retriever = MediaMetadataRetriever()
+    runCatching {
+      if (uri.scheme == "file" && uri.path != null) {
+        retriever.setDataSource(uri.path)
+      } else {
+        retriever.setDataSource(context, uri)
+      }
+      retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
+        ?.equals("yes", ignoreCase = true) == true
+    }.also {
+      runCatching { retriever.release() }
+    }.getOrDefault(false)
+  }
+
+  suspend fun extractMediaDurationMs(file: File): Long = withContext(Dispatchers.IO) {
+    val retriever = MediaMetadataRetriever()
+    runCatching {
+      retriever.setDataSource(file.absolutePath)
+      retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+    }.also {
+      runCatching { retriever.release() }
+    }.getOrDefault(0L)
+  }
+
+  suspend fun extractExifDetails(item: SoftCamMediaItem): MediaExifDetails = withContext(Dispatchers.IO) {
+    var width = item.width
+    var height = item.height
+    var cameraName: String? = null
+    var lensInfo: String? = null
+    var iso: String? = null
+    var shutter: String? = null
+    var aperture: String? = null
+    var focal: String? = null
+    var locationLabel: String? = null
+    var liveDurationMs = 0L
+
+    if (!item.isVideo) {
+      runCatching {
+        context.contentResolver.openInputStream(item.uri)?.use { stream ->
+          val exif = ExifInterface(stream)
+          if (width <= 0) width = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
+          if (height <= 0) height = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
+          cameraName = ExifInfoMapper.buildCameraLabel(
+            exif.getAttribute(ExifInterface.TAG_MAKE),
+            exif.getAttribute(ExifInterface.TAG_MODEL),
+          )
+          lensInfo = exif.getAttribute(ExifInterface.TAG_LENS_MODEL)
+          iso = exif.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY)?.let { "ISO $it" }
+          shutter = ExifInfoMapper.formatExposureTime(exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME))
+          aperture = ExifInfoMapper.formatAperture(exif.getAttribute(ExifInterface.TAG_F_NUMBER))
+          focal = ExifInfoMapper.formatFocalLength(exif.getAttribute(ExifInterface.TAG_FOCAL_LENGTH))
+          exif.latLong?.let { latLng ->
+            locationLabel = String.format(Locale.US, "%.4f, %.4f", latLng[0], latLng[1])
+          }
+        }
+      }
+      if (item.isMotionPhoto) {
+        val mp4 = extractEmbeddedMotionMp4(item.uri)
+        if (mp4 != null) {
+          liveDurationMs = extractMediaDurationMs(mp4)
+        }
+      }
+    } else if (width <= 0 || height <= 0) {
+      val retriever = MediaMetadataRetriever()
+      runCatching {
+        retriever.setDataSource(context, item.uri)
+        width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: width
+        height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: height
+      }.also {
+        runCatching { retriever.release() }
+      }
+    }
+
+    val sizeBytes = if (item.sizeBytes > 0L) item.sizeBytes else (queryContentLength(item.uri) ?: 0L)
+    MediaExifDetails(
+      displayName = item.displayName,
+      dateAddedSec = item.dateAddedSec,
+      width = width,
+      height = height,
+      sizeBytes = sizeBytes,
+      cameraName = cameraName,
+      lensInfo = lensInfo,
+      iso = iso,
+      shutterSpeed = shutter,
+      aperture = aperture,
+      focalLength = focal,
+      locationLabel = locationLabel,
+      isMotionPhoto = item.isMotionPhoto,
+      liveClipDurationMs = liveDurationMs,
+      isVideo = item.isVideo,
+      videoDurationMs = item.durationMs,
+    )
+  }
+
   private fun queryContentLength(uri: Uri): Long? {
     runCatching {
       context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
@@ -581,25 +930,60 @@ class MediaRepository @Inject constructor(
     }.getOrNull()
   }
 
-  private fun resolveMediaItem(uri: Uri): SoftCamMediaItem? {
+  private fun resolveMediaItem(uri: Uri, fallbackFavorites: Set<String>): SoftCamMediaItem? {
     return runCatching {
       val resolver = context.contentResolver
       val mime = resolver.getType(uri) ?: ""
       val isVideo = mime.startsWith("video/") || uri.toString().endsWith(".mp4")
       var displayName = uri.lastPathSegment ?: "SoftCam"
       var dateSec = 0L
-      resolver.query(
-        uri,
-        arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.DATE_ADDED),
-        null,
-        null,
-        null,
-      )?.use { cursor ->
+      var isFavMediaStore = false
+      var durationMs = 0L
+      var width = 0
+      var height = 0
+      var sizeBytes = 0L
+
+      val cols = buildList {
+        add(MediaStore.MediaColumns.DISPLAY_NAME)
+        add(MediaStore.MediaColumns.DATE_ADDED)
+        add(MediaStore.MediaColumns.WIDTH)
+        add(MediaStore.MediaColumns.HEIGHT)
+        add(MediaStore.MediaColumns.SIZE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+          add(MediaStore.MediaColumns.IS_FAVORITE)
+        }
+        if (isVideo) {
+          add(MediaStore.Video.VideoColumns.DURATION)
+        }
+      }.toTypedArray()
+
+      resolver.query(uri, cols, null, null, null)?.use { cursor ->
         if (!cursor.moveToFirst()) return null
-        val nameIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
-        val dateIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED)
-        if (nameIdx >= 0) displayName = cursor.getString(nameIdx) ?: displayName
-        if (dateIdx >= 0) dateSec = cursor.getLong(dateIdx)
+        cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME).takeIf { it >= 0 }?.let {
+          displayName = cursor.getString(it) ?: displayName
+        }
+        cursor.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED).takeIf { it >= 0 }?.let {
+          dateSec = cursor.getLong(it)
+        }
+        cursor.getColumnIndex(MediaStore.MediaColumns.WIDTH).takeIf { it >= 0 }?.let {
+          width = cursor.getInt(it)
+        }
+        cursor.getColumnIndex(MediaStore.MediaColumns.HEIGHT).takeIf { it >= 0 }?.let {
+          height = cursor.getInt(it)
+        }
+        cursor.getColumnIndex(MediaStore.MediaColumns.SIZE).takeIf { it >= 0 }?.let {
+          sizeBytes = cursor.getLong(it)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+          cursor.getColumnIndex(MediaStore.MediaColumns.IS_FAVORITE).takeIf { it >= 0 }?.let {
+            isFavMediaStore = cursor.getInt(it) == 1
+          }
+        }
+        if (isVideo) {
+          cursor.getColumnIndex(MediaStore.Video.VideoColumns.DURATION).takeIf { it >= 0 }?.let {
+            durationMs = cursor.getLong(it)
+          }
+        }
       }
       val isMotion = !isVideo && hasEmbeddedMotionMp4(uri)
       SoftCamMediaItem(
@@ -608,25 +992,36 @@ class MediaRepository @Inject constructor(
         isVideo = isVideo,
         isMotionPhoto = isMotion,
         dateAddedSec = dateSec,
+        isFavorite = isFavMediaStore || (uri.toString() in fallbackFavorites),
+        durationMs = durationMs,
+        width = width,
+        height = height,
+        sizeBytes = sizeBytes,
       )
     }.getOrNull()
   }
 
-  private fun queryOwnedMediaStoreFallback(): List<SoftCamMediaItem> {
+  private fun queryOwnedMediaStoreFallback(fallbackFavorites: Set<String>): List<SoftCamMediaItem> {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return emptyList()
     val results = mutableListOf<SoftCamMediaItem>()
-    val projection = arrayOf(
-      MediaStore.MediaColumns._ID,
-      MediaStore.MediaColumns.DISPLAY_NAME,
-      MediaStore.MediaColumns.DATE_ADDED,
-    )
+    val imgProjection = buildList {
+      add(MediaStore.MediaColumns._ID)
+      add(MediaStore.MediaColumns.DISPLAY_NAME)
+      add(MediaStore.MediaColumns.DATE_ADDED)
+      add(MediaStore.MediaColumns.WIDTH)
+      add(MediaStore.MediaColumns.HEIGHT)
+      add(MediaStore.MediaColumns.SIZE)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        add(MediaStore.MediaColumns.IS_FAVORITE)
+      }
+    }.toTypedArray()
     val selection = "${MediaStore.MediaColumns.OWNER_PACKAGE_NAME} = ?"
     val args = arrayOf(context.packageName)
 
     runCatching {
       context.contentResolver.query(
         MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-        projection,
+        imgProjection,
         selection,
         args,
         "${MediaStore.MediaColumns.DATE_ADDED} DESC",
@@ -634,20 +1029,74 @@ class MediaRepository @Inject constructor(
         val idCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
         val nameCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
         val dateCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
+        val wCol = c.getColumnIndex(MediaStore.MediaColumns.WIDTH)
+        val hCol = c.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
+        val sizeCol = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
+        val favCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+          c.getColumnIndex(MediaStore.MediaColumns.IS_FAVORITE)
+        } else -1
+
         while (c.moveToNext()) {
           val id = c.getLong(idCol)
           val name = c.getString(nameCol) ?: "IMG"
           val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+          val isFavStore = favCol >= 0 && c.getInt(favCol) == 1
           results += SoftCamMediaItem(
             uri = uri,
             displayName = name,
             isVideo = false,
             isMotionPhoto = hasEmbeddedMotionMp4(uri),
             dateAddedSec = c.getLong(dateCol),
+            isFavorite = isFavStore || (uri.toString() in fallbackFavorites),
+            width = if (wCol >= 0) c.getInt(wCol) else 0,
+            height = if (hCol >= 0) c.getInt(hCol) else 0,
+            sizeBytes = if (sizeCol >= 0) c.getLong(sizeCol) else 0L,
           )
         }
       }
     }
+
+    val vidProjection = imgProjection + MediaStore.Video.VideoColumns.DURATION
+    runCatching {
+      context.contentResolver.query(
+        MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+        vidProjection,
+        selection,
+        args,
+        "${MediaStore.MediaColumns.DATE_ADDED} DESC",
+      )?.use { c ->
+        val idCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+        val nameCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+        val dateCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
+        val durCol = c.getColumnIndex(MediaStore.Video.VideoColumns.DURATION)
+        val wCol = c.getColumnIndex(MediaStore.MediaColumns.WIDTH)
+        val hCol = c.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
+        val sizeCol = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
+        val favCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+          c.getColumnIndex(MediaStore.MediaColumns.IS_FAVORITE)
+        } else -1
+
+        while (c.moveToNext()) {
+          val id = c.getLong(idCol)
+          val name = c.getString(nameCol) ?: "VID"
+          val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+          val isFavStore = favCol >= 0 && c.getInt(favCol) == 1
+          results += SoftCamMediaItem(
+            uri = uri,
+            displayName = name,
+            isVideo = true,
+            isMotionPhoto = false,
+            dateAddedSec = c.getLong(dateCol),
+            isFavorite = isFavStore || (uri.toString() in fallbackFavorites),
+            durationMs = if (durCol >= 0) c.getLong(durCol) else 0L,
+            width = if (wCol >= 0) c.getInt(wCol) else 0,
+            height = if (hCol >= 0) c.getInt(hCol) else 0,
+            sizeBytes = if (sizeCol >= 0) c.getLong(sizeCol) else 0L,
+          )
+        }
+      }
+    }
+
     return results.sortedByDescending { it.dateAddedSec }
   }
 
@@ -673,7 +1122,7 @@ class MediaRepository @Inject constructor(
           MediaFormat.KEY_COLOR_FORMAT,
           MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
         )
-        setInteger(MediaFormat.KEY_QUALITY, 90)
+        setInteger(MediaFormat.KEY_QUALITY, 95)
       }
       codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
       codec.start()

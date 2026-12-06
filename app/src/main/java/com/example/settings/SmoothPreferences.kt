@@ -41,6 +41,7 @@ enum class SmoothUiQuality(val label: String) {
 }
 
 enum class EisMode(val label: String) {
+  AUTO("Otomatis"),
   OFF("Off"),
   STANDARD("Standard"),
   CINEMATIC("Cinematic"),
@@ -69,6 +70,23 @@ data class LutPersistedIndex(
 enum class PhotoFormat(val label: String) {
   JPEG("JPEG"),
   HEIF("HEIF"),
+  JPEG_ULTRA_HDR("Ultra HDR"),
+}
+
+enum class PhotoQualityPreset(val label: String, val jpegQuality: Int) {
+  STANDARD("Standar", 96),
+  HIGH("Tinggi", 98),
+  MAXIMUM("Maksimum", 100),
+}
+
+enum class VideoResolutionOption(val label: String) {
+  FHD_1080P("1080p"),
+  UHD_4K("4K"),
+}
+
+enum class VideoPriority(val label: String) {
+  STABILIZATION("Prioritas Stabil"),
+  RESOLUTION("Prioritas Resolusi"),
 }
 
 enum class CameraMode(val label: String) {
@@ -106,7 +124,7 @@ data class SmoothSettingsState(
   val smoothFrameGyro: Boolean = true,
   val smoothUiQuality: SmoothUiQuality = SmoothUiQuality.FULL,
   val targetFps: Int = 30,
-  val eisMode: EisMode = EisMode.STANDARD,
+  val eisMode: EisMode = EisMode.AUTO,
   val livePhotoEnabled: Boolean = true,
   val liveAudioEnabled: Boolean = false,
   val saveSeparateLiveVideo: Boolean = false,
@@ -117,6 +135,15 @@ data class SmoothSettingsState(
   val showHistogram: Boolean = false,
   val hdrEnabled: Boolean = true,
   val photoFormat: PhotoFormat = PhotoFormat.JPEG,
+  val photoQualityPreset: PhotoQualityPreset = PhotoQualityPreset.MAXIMUM,
+  val autoNightModeEnabled: Boolean = true,
+  val smartHoldStillEnabled: Boolean = true,
+  val maxResolutionEnabled: Boolean = false,
+  val videoResolution: VideoResolutionOption = VideoResolutionOption.FHD_1080P,
+  val videoPriority: VideoPriority = VideoPriority.STABILIZATION,
+  val saveSpaceHevcEnabled: Boolean = false,
+  val hdr10VideoEnabled: Boolean = false,
+  val softwareStabEnabled: Boolean = true,
   val selectedLutId: String = com.example.lut.LutConstants.IDENTITY_LUT_ID,
   val lutIntensity: Int = com.example.lut.LutConstants.DEFAULT_INTENSITY,
   val timerSeconds: Int = 0,
@@ -153,6 +180,15 @@ class SmoothPreferencesRepository @Inject constructor(
     val SHOW_HISTOGRAM = booleanPreferencesKey("show_histogram")
     val HDR_ENABLED = booleanPreferencesKey("hdr_enabled")
     val PHOTO_FORMAT = stringPreferencesKey("photo_format")
+    val PHOTO_QUALITY_PRESET = stringPreferencesKey("photo_quality_preset")
+    val AUTO_NIGHT_MODE = booleanPreferencesKey("auto_night_mode_enabled")
+    val SMART_HOLD_STILL = booleanPreferencesKey("smart_hold_still_enabled")
+    val MAX_RESOLUTION = booleanPreferencesKey("max_resolution_enabled")
+    val VIDEO_RESOLUTION = stringPreferencesKey("video_resolution")
+    val VIDEO_PRIORITY = stringPreferencesKey("video_priority")
+    val SAVE_SPACE_HEVC = booleanPreferencesKey("save_space_hevc")
+    val HDR10_VIDEO = booleanPreferencesKey("hdr10_video_enabled")
+    val SOFTWARE_STAB = booleanPreferencesKey("software_stab_enabled")
     val FILTER_PRESET = stringPreferencesKey("filter_preset")
     val SELECTED_LUT_ID = stringPreferencesKey("selected_lut_id")
     val LUT_INTENSITY = intPreferencesKey("lut_intensity")
@@ -167,6 +203,9 @@ class SmoothPreferencesRepository @Inject constructor(
     val WATERMARK_SHOW_LENS = booleanPreferencesKey("watermark_show_lens")
     val WATERMARK_SHOW_TIMESTAMP = booleanPreferencesKey("watermark_show_timestamp")
     val WATERMARK_GLASS_ALPHA = floatPreferencesKey("watermark_glass_alpha")
+    val FAVORITE_MEDIA_URIS = stringPreferencesKey("favorite_media_uris_csv")
+    val DEFAULT_LIVE_EFFECT = stringPreferencesKey("default_live_effect")
+    val HAS_SHOWN_LIVE_HINT = booleanPreferencesKey("has_shown_live_hint")
   }
 
   private val json = kotlinx.serialization.json.Json {
@@ -196,7 +235,7 @@ class SmoothPreferencesRepository @Inject constructor(
         ?: SmoothUiQuality.FULL,
       targetFps = prefs[Keys.TARGET_FPS] ?: 30,
       eisMode = prefs[Keys.EIS_MODE]?.let { runCatching { EisMode.valueOf(it) }.getOrNull() }
-        ?: EisMode.STANDARD,
+        ?: EisMode.AUTO,
       livePhotoEnabled = prefs[Keys.LIVE_PHOTO] ?: true,
       liveAudioEnabled = prefs[Keys.LIVE_AUDIO] ?: false,
       saveSeparateLiveVideo = prefs[Keys.LIVE_SEPARATE_VIDEO] ?: false,
@@ -209,6 +248,18 @@ class SmoothPreferencesRepository @Inject constructor(
       hdrEnabled = prefs[Keys.HDR_ENABLED] ?: true,
       photoFormat = prefs[Keys.PHOTO_FORMAT]?.let { runCatching { PhotoFormat.valueOf(it) }.getOrNull() }
         ?: PhotoFormat.JPEG,
+      photoQualityPreset = prefs[Keys.PHOTO_QUALITY_PRESET]?.let { runCatching { PhotoQualityPreset.valueOf(it) }.getOrNull() }
+        ?: PhotoQualityPreset.MAXIMUM,
+      autoNightModeEnabled = prefs[Keys.AUTO_NIGHT_MODE] ?: true,
+      smartHoldStillEnabled = prefs[Keys.SMART_HOLD_STILL] ?: true,
+      maxResolutionEnabled = prefs[Keys.MAX_RESOLUTION] ?: false,
+      videoResolution = prefs[Keys.VIDEO_RESOLUTION]?.let { runCatching { VideoResolutionOption.valueOf(it) }.getOrNull() }
+        ?: VideoResolutionOption.FHD_1080P,
+      videoPriority = prefs[Keys.VIDEO_PRIORITY]?.let { runCatching { VideoPriority.valueOf(it) }.getOrNull() }
+        ?: VideoPriority.STABILIZATION,
+      saveSpaceHevcEnabled = prefs[Keys.SAVE_SPACE_HEVC] ?: false,
+      hdr10VideoEnabled = prefs[Keys.HDR10_VIDEO] ?: false,
+      softwareStabEnabled = prefs[Keys.SOFTWARE_STAB] ?: true,
       selectedLutId = resolvedLutId,
       lutIntensity = validIntensity,
       timerSeconds = prefs[Keys.TIMER_SECONDS] ?: 0,
@@ -239,6 +290,22 @@ class SmoothPreferencesRepository @Inject constructor(
       ?: emptyList()
   }
 
+  val favoriteMediaUrisFlow: Flow<Set<String>> = context.softCamDataStore.data.map { prefs ->
+    prefs[Keys.FAVORITE_MEDIA_URIS]
+      ?.split("|")
+      ?.filter { it.isNotBlank() }
+      ?.toSet()
+      ?: emptySet()
+  }
+
+  val defaultLiveEffectFlow: Flow<String> = context.softCamDataStore.data.map { prefs ->
+    prefs[Keys.DEFAULT_LIVE_EFFECT] ?: "LIVE"
+  }
+
+  val hasShownLiveHintFlow: Flow<Boolean> = context.softCamDataStore.data.map { prefs ->
+    prefs[Keys.HAS_SHOWN_LIVE_HINT] ?: false
+  }
+
   suspend fun applyPreset(preset: SmoothPreset) {
     context.softCamDataStore.edit { prefs ->
       prefs[Keys.PRESET] = preset.name
@@ -250,7 +317,7 @@ class SmoothPreferencesRepository @Inject constructor(
           prefs[Keys.FRAME_GYRO] = true
           prefs[Keys.UI_QUALITY] = SmoothUiQuality.FULL.name
           prefs[Keys.TARGET_FPS] = 30
-          prefs[Keys.EIS_MODE] = EisMode.STANDARD.name
+          prefs[Keys.EIS_MODE] = EisMode.AUTO.name
         }
         SmoothPreset.CINEMATIC_SMOOTH -> {
           prefs[Keys.ZOOM_SPEED] = SmoothZoomSpeed.SLOW.name
@@ -351,6 +418,42 @@ class SmoothPreferencesRepository @Inject constructor(
     context.softCamDataStore.edit { it[Keys.PHOTO_FORMAT] = format.name }
   }
 
+  suspend fun updatePhotoQualityPreset(preset: PhotoQualityPreset) {
+    context.softCamDataStore.edit { it[Keys.PHOTO_QUALITY_PRESET] = preset.name }
+  }
+
+  suspend fun updateAutoNightModeEnabled(enabled: Boolean) {
+    context.softCamDataStore.edit { it[Keys.AUTO_NIGHT_MODE] = enabled }
+  }
+
+  suspend fun updateSmartHoldStillEnabled(enabled: Boolean) {
+    context.softCamDataStore.edit { it[Keys.SMART_HOLD_STILL] = enabled }
+  }
+
+  suspend fun updateMaxResolutionEnabled(enabled: Boolean) {
+    context.softCamDataStore.edit { it[Keys.MAX_RESOLUTION] = enabled }
+  }
+
+  suspend fun updateVideoResolution(resolution: VideoResolutionOption) {
+    context.softCamDataStore.edit { it[Keys.VIDEO_RESOLUTION] = resolution.name }
+  }
+
+  suspend fun updateVideoPriority(priority: VideoPriority) {
+    context.softCamDataStore.edit { it[Keys.VIDEO_PRIORITY] = priority.name }
+  }
+
+  suspend fun updateSaveSpaceHevcEnabled(enabled: Boolean) {
+    context.softCamDataStore.edit { it[Keys.SAVE_SPACE_HEVC] = enabled }
+  }
+
+  suspend fun updateHdr10VideoEnabled(enabled: Boolean) {
+    context.softCamDataStore.edit { it[Keys.HDR10_VIDEO] = enabled }
+  }
+
+  suspend fun updateSoftwareStabEnabled(enabled: Boolean) {
+    context.softCamDataStore.edit { it[Keys.SOFTWARE_STAB] = enabled }
+  }
+
   suspend fun migrateLegacyFilterPresetIfNeeded() {
     context.softCamDataStore.edit { prefs ->
       val legacy = prefs[Keys.FILTER_PRESET]
@@ -445,6 +548,25 @@ class SmoothPreferencesRepository @Inject constructor(
     context.softCamDataStore.edit { prefs ->
       val current = prefs[Keys.GALLERY_URIS]?.split("|")?.filter { it.isNotBlank() } ?: emptyList()
       prefs[Keys.GALLERY_URIS] = current.filterNot { it == uriString }.joinToString("|")
+      val favs = prefs[Keys.FAVORITE_MEDIA_URIS]?.split("|")?.filter { it.isNotBlank() } ?: emptyList()
+      prefs[Keys.FAVORITE_MEDIA_URIS] = favs.filterNot { it == uriString }.joinToString("|")
     }
+  }
+
+  suspend fun setMediaFavoriteFallback(uriString: String, favorite: Boolean) {
+    context.softCamDataStore.edit { prefs ->
+      val current = prefs[Keys.FAVORITE_MEDIA_URIS]?.split("|")?.filter { it.isNotBlank() }?.toMutableSet()
+        ?: mutableSetOf()
+      if (favorite) current.add(uriString) else current.remove(uriString)
+      prefs[Keys.FAVORITE_MEDIA_URIS] = current.joinToString("|")
+    }
+  }
+
+  suspend fun updateDefaultLiveEffect(effectName: String) {
+    context.softCamDataStore.edit { it[Keys.DEFAULT_LIVE_EFFECT] = effectName }
+  }
+
+  suspend fun markLiveHintShown() {
+    context.softCamDataStore.edit { it[Keys.HAS_SHOWN_LIVE_HINT] = true }
   }
 }

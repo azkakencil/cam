@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.camera.CameraHardwareCapabilities
+import com.example.camera.StabilizationPlan
 import com.example.lut.LutConstants
 import com.example.lut.LutItem
 import com.example.ui.glass.GlassSheet
@@ -50,6 +51,7 @@ import com.example.ui.theme.TextSecondary
 fun SmoothPreferencesSheet(
   settings: SmoothSettingsState,
   capabilities: CameraHardwareCapabilities,
+  stabilizationPlan: StabilizationPlan,
   luts: List<LutItem>,
   onOpenLutLibrary: () -> Unit,
   onSelectLutIntensity: (Int) -> Unit,
@@ -61,6 +63,16 @@ fun SmoothPreferencesSheet(
   onSelectUiQuality: (SmoothUiQuality) -> Unit,
   onSelectFps: (Int) -> Unit,
   onSelectEisMode: (EisMode) -> Unit,
+  onSelectPhotoQualityPreset: (PhotoQualityPreset) -> Unit,
+  onSelectPhotoFormat: (PhotoFormat) -> Unit,
+  onToggleAutoNightMode: (Boolean) -> Unit,
+  onToggleSmartHoldStill: (Boolean) -> Unit,
+  onToggleMaxResolution: (Boolean) -> Unit,
+  onSelectVideoResolution: (VideoResolutionOption) -> Unit,
+  onSelectVideoPriority: (VideoPriority) -> Unit,
+  onToggleSaveSpaceHevc: (Boolean) -> Unit,
+  onToggleHdr10Video: (Boolean) -> Unit,
+  onToggleSoftwareStab: (Boolean) -> Unit,
   onToggleLiveAudio: (Boolean) -> Unit,
   onToggleSeparateLiveVideo: (Boolean) -> Unit,
   onToggleHoldStillHint: (Boolean) -> Unit,
@@ -187,11 +199,68 @@ fun SmoothPreferencesSheet(
         fontSize = 12.sp,
       )
 
-      // EIS Mode + crop trade-off explanation
-      SectionLabel("Stabilisasi (EIS + OIS)")
-      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      // Kualitas Foto (iPhone-Crisp Photo Pipeline)
+      SectionLabel(stringResource(R.string.photo_quality_section))
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        PhotoQualityPreset.entries.forEach { qPreset ->
+          GlassChip(
+            label = qPreset.label,
+            selected = settings.photoQualityPreset == qPreset,
+            onClick = { onSelectPhotoQualityPreset(qPreset) },
+            testTag = "photo_quality_${qPreset.name}",
+          )
+        }
+      }
+      Text(
+        text = "Maksimum memakai JPEG 100 / passthrough lossless tanpa decode-encode ulang.",
+        color = TextSecondary,
+        fontSize = 11.5.sp,
+      )
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        PhotoFormat.entries.forEach { fmt ->
+          val supported = fmt != PhotoFormat.JPEG_ULTRA_HDR || capabilities.supportsUltraHdr
+          GlassChip(
+            label = if (supported) fmt.label else "${fmt.label} (N/A)",
+            selected = settings.photoFormat == fmt,
+            enabled = supported,
+            onClick = { onSelectPhotoFormat(fmt) },
+            testTag = "photo_format_${fmt.name}",
+          )
+        }
+      }
+      SmoothToggleRow(
+        title = "Malam Otomatis",
+        subtitle = "Aktifkan multi-frame Malam saat cahaya redup otomatis",
+        checked = settings.autoNightModeEnabled,
+        onCheckedChange = onToggleAutoNightMode,
+      )
+      SmoothToggleRow(
+        title = "Tahan Stabil",
+        subtitle = "Tunggu sebentar (maks 0.2d) bila tangan goyang saat memotret",
+        checked = settings.smartHoldStillEnabled,
+        onCheckedChange = onToggleSmartHoldStill,
+      )
+      SmoothToggleRow(
+        title = "Resolusi Maksimum",
+        subtitle = "Utamakan resolusi sensor penuh di atas kecepatan bidik",
+        checked = settings.maxResolutionEnabled,
+        onCheckedChange = onToggleMaxResolution,
+      )
+
+      // Stabilisasi Otomatis + Video Kualitas Tinggi
+      SectionLabel(stringResource(R.string.stab_section_title))
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
         EisMode.entries.forEach { eis ->
-          val supported = eis == EisMode.OFF || capabilities.supportsEis
+          val supported = eis == EisMode.OFF || eis == EisMode.AUTO || capabilities.supportsEis || capabilities.supportsPreviewStabilization
           GlassChip(
             label = if (supported) eis.label else "${eis.label} (N/A)",
             selected = settings.eisMode == eis,
@@ -201,12 +270,62 @@ fun SmoothPreferencesSheet(
           )
         }
       }
+      stabilizationPlan.statusReason?.let { reason ->
+        Text(
+          text = "Status: ${stabilizationPlan.pillLabel ?: "Otomatis"} — $reason",
+          color = IosYellow,
+          fontSize = 11.5.sp,
+        )
+      }
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        VideoResolutionOption.entries.forEach { resOpt ->
+          val supported = resOpt == VideoResolutionOption.FHD_1080P || capabilities.supports4k30
+          GlassChip(
+            label = if (supported) resOpt.label else "${resOpt.label} (N/A)",
+            selected = settings.videoResolution == resOpt,
+            enabled = supported,
+            onClick = { onSelectVideoResolution(resOpt) },
+            testTag = "video_res_${resOpt.name}",
+          )
+        }
+        VideoPriority.entries.forEach { prio ->
+          GlassChip(
+            label = prio.label,
+            selected = settings.videoPriority == prio,
+            onClick = { onSelectVideoPriority(prio) },
+            testTag = "video_prio_${prio.name}",
+          )
+        }
+      }
+      SmoothToggleRow(
+        title = "Hemat Ruang (HEVC)",
+        subtitle = if (capabilities.supportsHevcVideo) "Rekam efisiensi tinggi ukuran ~35% lebih hemat" else "Tidak didukung perangkat ini",
+        checked = settings.saveSpaceHevcEnabled && capabilities.supportsHevcVideo,
+        onCheckedChange = onToggleSaveSpaceHevc,
+      )
+      SmoothToggleRow(
+        title = "Video HDR 10-bit (HLG)",
+        subtitle = if (capabilities.supportsHdr10Video) "Rentang dinamis HLG10 warna luas" else "Sensor 10-bit HLG tidak tersedia",
+        checked = settings.hdr10VideoEnabled && capabilities.supportsHdr10Video,
+        onCheckedChange = onToggleHdr10Video,
+      )
+      if (!capabilities.supportsEis && !capabilities.supportsOis) {
+        SmoothToggleRow(
+          title = "Stabilisasi Software (Gyro)",
+          subtitle = "Crop ~10% dengan kompensasi giroskop bila EIS/OIS absen",
+          checked = settings.softwareStabEnabled,
+          onCheckedChange = onToggleSoftwareStab,
+        )
+      }
       GlassSurface(
         shape = RoundedCornerShape(14.dp),
         tintAlpha = 0.25f,
       ) {
         Text(
-          text = stringResource(R.string.eis_crop_note),
+          text = stringResource(R.string.eis_auto_note),
           color = TextSecondary,
           fontSize = 12.sp,
           lineHeight = 16.sp,
